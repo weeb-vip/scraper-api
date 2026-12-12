@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/go-chi/chi"
@@ -77,7 +78,14 @@ func (h *handler) item(w http.ResponseWriter, r *http.Request) {
 	if !h.requireProgress(w) {
 		return
 	}
-	detail, err := h.progress.Item(r.Context(), chi.URLParam(r, "name"), chi.URLParam(r, "id"))
+	// Item ids carry a colon (anime:1). The admin panel percent-encodes them,
+	// and chi matches on the raw path, so the param arrives as anime%3A1.
+	id, err := url.PathUnescape(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad item id"})
+		return
+	}
+	detail, err := h.progress.Item(r.Context(), chi.URLParam(r, "name"), id)
 	if err != nil {
 		writeError(w, r, err)
 		return

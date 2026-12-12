@@ -146,6 +146,8 @@ func TestItemsParsesTheQuery(t *testing.T) {
 
 	rec = do(t, Router(&stubService{}, progress), "GET", "/r/items/anime:1", "")
 	assert.Equal(t, http.StatusOK, rec.Code)
+	rec = do(t, Router(&stubService{}, progress), "GET", "/r/items/anime%3A1", "")
+	assert.Equal(t, http.StatusOK, rec.Code, "the panel percent-encodes the colon")
 	rec = do(t, Router(&stubService{}, progress), "GET", "/r/items/nope", "")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
