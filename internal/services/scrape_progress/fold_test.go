@@ -1,0 +1,146 @@
+package scrape_progress
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	repo "github.com/weeb-vip/scraper-api/internal/db/repositories/scrape_progress"
+)
+
+var t0 = time.Date(2027, 1, 4, 14, 2, 0, 0, time.UTC)
+
+func at(sec int) int64 { return t0.Add(time.Duration(sec) * time.Second).UnixMilli() }
+
+func sp(s string) *string { return &s }
+
+// A seasonal run in miniature: the season page queues an anime, the anime a
+// cast list, the cast list a voice actor.
+func seasonal() []Event {
+	return []Event{
+		{Ev: EvRunStarted, Run: "r", Seq: 1, Ts: at(0), Workers: 2, Command: "seasonal --season WINTER_2027 --headless --limit 2"},
+		{Ev: EvItemQueued, Run: "r", Seq: 2, Ts: at(0), ID: "season:winter_2027", Kind: "season", Label: "Winter 2027 season page", URL: "https://myanimelist.net/anime/season/2027/winter", MaxAttempts: 4, Data: json.RawMessage(`{"url":"https://myanimelist.net/anime/season/2027/winter","seasonYear":"WINTER_2027"}`)},
+		{Ev: EvItemStarted, Run: "r", Seq: 3, Ts: at(1), ID: "season:winter_2027", Worker: 1, Attempt: 1},
+		{Ev: EvItemQueued, Run: "r", Seq: 4, Ts: at(6), ID: "anime:61003", Kind: "anime", Parent: sp("season:winter_2027"), Label: "Moonlit Garden", URL: "https://myanimelist.net/anime/61003/Moonlit_Garden", MaxAttempts: 4},
+		{Ev: EvItemFinished, Run: "r", Seq: 5, Ts: at(7), ID: "season:winter_2027", Attempt: 1, Outcome: "ok", Ms: 6000},
+		{Ev: EvItemStarted, Run: "r", Seq: 6, Ts: at(8), ID: "anime:61003", Worker: 2, Attempt: 1},
+		{Ev: EvItemFailed, Run: "r", Seq: 7, Ts: at(18), ID: "anime:61003", Attempt: 1, WillRetry: true, Error: "No english or japanese title, should retry", ErrorClass: "parse", Ms: 10000},
+		{Ev: EvItemStarted, Run: "r", Seq: 8, Ts: at(20), ID: "anime:61003", Worker: 1, Attempt: 2},
+		{Ev: EvItemQueued, Run: "r", Seq: 9, Ts: at(25), ID: "cast:61003", Kind: "cast", Parent: sp("anime:61003"), Label: "Moonlit Garden", URL: "https://myanimelist.net/anime/61003/Moonlit_Garden", MaxAttempts: 4, Data: json.RawMessage(`{"url":"https://myanimelist.net/anime/61003/Moonlit_Garden","id":"uuid-1","type":"characters_staff"}`)},
+		{Ev: EvItemFinished, Run: "r", Seq: 10, Ts: at(26), ID: "anime:61003", Attempt: 2, Outcome: "partial", Ms: 6000, Warnings: []string{"Page load timed out after 15000ms"}, Label: "Moonlit Garden (TV)"},
+		{Ev: EvItemStarted, Run: "r", Seq: 11, Ts: at(27), ID: "cast:61003", Worker: 2, Attempt: 1},
+		{Ev: EvItemQueued, Run: "r", Seq: 12, Ts: at(30), ID: "person:118", Kind: "person", Parent: sp("cast:61003"), Label: "Park, Romi", URL: "https://myanimelist.net/people/118/Romi_Park", MaxAttempts: 4, Data: json.RawMessage(`{"url":"https://myanimelist.net/people/118/Romi_Park","givenName":"Romi","familyName":"Park","type":"voice_actor"}`)},
+	}
+}
+
+func fold(events []Event) (*repo.ScrapeRun, map[string]*repo.ScrapeRunItem) {
+	run := &repo.ScrapeRun{Name: "r"}
+	items := map[string]*repo.ScrapeRunItem{}
+	FoldBatch(run, items, events)
+	return run, items
+}
+
+func TestFoldBuildsTheTree(t *testing.T) {
+	run, items := fold(seasonal())
+
+	assert.Equal(t, 2, run.Workers)
+	assert.Equal(t, int64(12), run.LastSeq)
+	assert.Equal(t, t0, *run.StartedAt)
+	assert.Nil(t, run.EndedAt)
+
+	assert.Equal(t, "season:winter_2027", items["season:winter_2027"].Path)
+	assert.Equal(t, "season:winter_2027/anime:61003/cast:61003/person:118", items["person:118"].Path)
+	assert.Equal(t, 3, items["person:118"].Depth)
+	assert.Equal(t, "cast:61003", *items["person:118"].ParentID)
+	assert.JSONEq(t, `{"url":"https://myanimelist.net/people/118/Romi_Park","givenName":"Romi","familyName":"Park","type":"voice_actor"}`, items["person:118"].Data)
+}
+
+func TestFoldFollowsAnItemThroughARetry(t *testing.T) {
+	_, items := fold(seasonal()[:7])
+	anime := items["anime:61003"]
+	assert.Equal(t, repo.StateRetrying, anime.State)
+	assert.Equal(t, int64(7), anime.QueueSeq, "a retry goes to the back of the queue")
+	assert.Equal(t, "parse", anime.ErrorClass)
+	assert.Nil(t, anime.FinishedAt)
+
+	_, items = fold(seasonal())
+	anime = items["anime:61003"]
+	assert.Equal(t, repo.StatePartial, anime.State)
+	assert.Equal(t, 2, anime.Attempt)
+	assert.Equal(t, "Moonlit Garden (TV)", anime.Label, "the label the scraper learned replaces the queued one")
+	assert.Equal(t, t0.Add(26*time.Second), *anime.FinishedAt)
+	assert.JSONEq(t, `["Page load timed out after 15000ms"]`, anime.Warnings)
+
+	attempts := readAttempts(anime)
+	require.Len(t, attempts, 2)
+	assert.Equal(t, Attempt{N: 1, Worker: 2, StartedAt: ptr(t0.Add(8 * time.Second)), Ms: 10000, Outcome: "error", Error: "No english or japanese title, should retry", ErrorClass: "parse"}, attempts[0])
+	assert.Equal(t, "partial", attempts[1].Outcome)
+	assert.Equal(t, 1, attempts[1].Worker)
+}
+
+func TestFoldFinalFailure(t *testing.T) {
+	events := append(seasonal()[:6], Event{Ev: EvItemFailed, Run: "r", Seq: 7, Ts: at(18), ID: "anime:61003", Attempt: 4, WillRetry: false, Error: "Timeout hit: 300000", ErrorClass: "timeout"})
+	_, items := fold(events)
+	anime := items["anime:61003"]
+	assert.Equal(t, repo.StateFailed, anime.State)
+	assert.Equal(t, 4, anime.Attempt)
+	assert.Equal(t, t0.Add(18*time.Second), *anime.FinishedAt)
+}
+
+func TestFoldIsIdempotentAndIgnoresStaleEvents(t *testing.T) {
+	run, items := fold(seasonal())
+	before := *items["anime:61003"]
+
+	// Redelivered: the same events again change nothing.
+	FoldBatch(run, items, seasonal())
+	assert.Equal(t, before, *items["anime:61003"])
+
+	// An old "started" never moves a finished item back to running.
+	FoldBatch(run, items, []Event{{Ev: EvItemStarted, Run: "r", Seq: 6, Ts: at(8), ID: "anime:61003", Worker: 2, Attempt: 1}})
+	assert.Equal(t, repo.StatePartial, items["anime:61003"].State)
+}
+
+func TestFoldOutOfOrderStillEndsRight(t *testing.T) {
+	// With several replicas a later event can be folded before the item's
+	// queued event; the queued event still fills in what only it knows.
+	events := seasonal()
+	run := &repo.ScrapeRun{Name: "r"}
+	items := map[string]*repo.ScrapeRunItem{}
+	FoldBatch(run, items, []Event{events[9]}) // anime finished, seq 10
+	assert.Equal(t, repo.StatePartial, items["anime:61003"].State)
+	assert.Equal(t, "anime", items["anime:61003"].Kind)
+
+	FoldBatch(run, items, events[:9])
+	anime := items["anime:61003"]
+	assert.Equal(t, repo.StatePartial, anime.State, "older events do not regress the state")
+	assert.Equal(t, "season:winter_2027/anime:61003", anime.Path)
+	assert.Equal(t, "https://myanimelist.net/anime/61003/Moonlit_Garden", anime.URL)
+	assert.Len(t, readAttempts(anime), 2, "attempt history is still filled in")
+}
+
+func TestFoldRunSummaryEndsTheRun(t *testing.T) {
+	run, _ := fold(append(seasonal(), Event{Ev: EvRunSummary, Run: "r", Seq: 13, Ts: at(40), Deduped: 7}))
+	assert.Equal(t, t0.Add(40*time.Second), *run.EndedAt)
+	assert.Equal(t, 7, run.Deduped)
+}
+
+func TestBatchIDsIncludesParents(t *testing.T) {
+	assert.Equal(t, []string{"season:winter_2027", "anime:61003", "cast:61003", "person:118"}, BatchIDs(seasonal()))
+}
+
+func TestDecodeEvent(t *testing.T) {
+	ev, err := DecodeEvent([]byte(`{"v":1,"ev":"item.failed","run":"r","seq":3,"ts":1,"id":"anime:1","attempt":2,"willRetry":true,"error":"x","errorClass":"other","ms":5}`))
+	require.NoError(t, err)
+	assert.True(t, ev.WillRetry)
+	assert.Equal(t, 2, ev.Attempt)
+
+	for _, bad := range []string{`nope`, `{"ev":"item.started","run":"r","seq":1}`, `{"ev":"what","run":"r","seq":1}`, `{"ev":"run.started","seq":1}`} {
+		_, err := DecodeEvent([]byte(bad))
+		assert.Error(t, err, bad)
+	}
+	events, errs := DecodeBatch([][]byte{[]byte(`{"ev":"run.started","run":"r","seq":1}`), []byte(`x`)})
+	assert.Len(t, events, 1)
+	assert.Len(t, errs, 1)
+}

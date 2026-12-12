@@ -1,0 +1,132 @@
+package scrape_progress
+
+import "time"
+
+// ScrapeRun is one scrape run: what the Job said about it, kept past the
+// Job's 48h TTL, and what its progress events said.
+type ScrapeRun struct {
+	Name        string `gorm:"primaryKey"`
+	Kind        string
+	Summary     string
+	TriggeredBy string
+	CronJob     string
+	Scheduled   bool
+	Command     string
+	Pod         string
+	Workers     int
+	CreatedAt   time.Time
+	StartedAt   *time.Time
+	LastEventAt *time.Time
+	EndedAt     *time.Time
+	LastSeq     int64
+	Deduped     int
+	Status      string
+	Reason      string
+	FinishedAt  *time.Time
+	UpdatedAt   time.Time
+}
+
+func (ScrapeRun) TableName() string { return "scrape_run" }
+
+// Item states.
+const (
+	StateQueued   = "queued"
+	StateRunning  = "running"
+	StateRetrying = "retrying"
+	StateOK       = "ok"
+	StatePartial  = "partial"
+	StateFailed   = "failed"
+)
+
+// ScrapeRunItem is one page a run queued, as of the last event about it.
+type ScrapeRunItem struct {
+	RunName     string `gorm:"primaryKey"`
+	ID          string `gorm:"primaryKey"`
+	Kind        string
+	ParentID    *string
+	Path        string
+	Depth       int
+	Label       string
+	URL         string `gorm:"column:url"`
+	Data        string `gorm:"type:jsonb"`
+	State       string
+	Attempt     int
+	MaxAttempts int
+	Worker      int
+	QueuedAt    time.Time
+	QueueSeq    int64
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
+	DurationMs  int64
+	Error       string
+	ErrorClass  string
+	Warnings    string `gorm:"type:jsonb"`
+	Attempts    string `gorm:"type:jsonb"`
+	LastSeq     int64
+}
+
+func (ScrapeRunItem) TableName() string { return "scrape_run_item" }
+
+// ItemRow is an item as a list returns it, with what the list needs to show
+// it without another query per row.
+type ItemRow struct {
+	ScrapeRunItem
+	// QueuePosition is 1-based, for queued and retrying items only.
+	QueuePosition *int
+	// Children is how many items this one queued directly.
+	Children int
+	// Matches: the item itself passes the list's filter. False for an item
+	// listed only because something below it does.
+	Matches bool
+	// Total is the number of rows the query matched, before paging.
+	Total int
+}
+
+// ItemFilter narrows a list of items. Empty fields do not filter.
+type ItemFilter struct {
+	Kind   string
+	States []string
+	// Q matches the label or the URL, case-insensitively.
+	Q string
+}
+
+// Active reports whether the filter narrows anything.
+func (f ItemFilter) Active() bool {
+	return f.Kind != "" || len(f.States) > 0 || f.Q != ""
+}
+
+// ItemQuery is a page of items.
+type ItemQuery struct {
+	Filter ItemFilter
+	// Parent nil lists matching items anywhere in the run. Non-nil lists the
+	// children of that item ("" for the run's top level), and with a filter,
+	// those that match or have something matching below them.
+	Parent *string
+	// Sort: problems (default), queue, recent, az.
+	Sort   string
+	Offset int
+	Limit  int
+}
+
+// Subtree counts what is below an item, by state.
+type Subtree struct {
+	ByState map[string]int
+	// Matching is how many below it pass the filter.
+	Matching int
+}
+
+// StateCount is a count of one run's items of one kind in one state.
+type StateCount struct {
+	RunName string
+	Kind    string
+	State   string
+	N       int
+}
+
+// Bucket counts items queued and finished in one time bucket of a run.
+type Bucket struct {
+	B        int
+	Queued   int
+	Finished int
+	Failed   int
+}

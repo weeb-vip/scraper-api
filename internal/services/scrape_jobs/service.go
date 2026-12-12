@@ -27,6 +27,9 @@ const (
 	annoTriggeredBy = "weeb.vip/triggered-by"
 	// The label the Job controller puts on a Job's pods.
 	labelJobName = "batch.kubernetes.io/job-name"
+	// envRun tells the scraper its run's name, for its progress events'
+	// subject (scrape.runs.<run>.items).
+	envRun = "SCRAPE_RUN"
 
 	defaultTTL   = int32(48 * 60 * 60)
 	defaultLimit = 50
@@ -51,6 +54,11 @@ const (
 	StatusRunning   Status = "running"
 	StatusSucceeded Status = "succeeded"
 	StatusFailed    Status = "failed"
+	// StatusCancelled and StatusUnknown only describe archived runs, whose
+	// Job is gone: one cancelled from the admin panel, and one whose Job went
+	// before its end was seen.
+	StatusCancelled Status = "cancelled"
+	StatusUnknown   Status = "unknown"
 )
 
 // Run is one execution of a scrape: a Job started from the admin panel, or
@@ -68,6 +76,37 @@ type Run struct {
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	Pod         string     `json:"pod,omitempty"`
 	Command     []string   `json:"command,omitempty"`
+	// Progress is the item counts from the scraper's progress events, when
+	// there are any. Filled in by the HTTP layer from scrape_progress.
+	Progress *RunProgress `json:"progress,omitempty"`
+	// Archived: the Job is gone (48h after it finished) and this run comes
+	// from what scrape_progress kept.
+	Archived bool `json:"archived,omitempty"`
+}
+
+// Outcome is what a finished run achieved, which the Job's own status cannot
+// say: the scraper exits 0 however many items failed inside it.
+type Outcome string
+
+const (
+	OutcomeSucceeded             Outcome = "succeeded"
+	OutcomeSucceededWithFailures Outcome = "succeeded_with_failures"
+	OutcomeFailed                Outcome = "failed"
+	OutcomeCancelled             Outcome = "cancelled"
+)
+
+// RunProgress is a run's item counts, for the run list's mini progress bar.
+type RunProgress struct {
+	Known    int `json:"known"`
+	Done     int `json:"done"`
+	Partial  int `json:"partial"`
+	Failed   int `json:"failed"`
+	Running  int `json:"running"`
+	Retrying int `json:"retrying"`
+	Queued   int `json:"queued"`
+	// Outcome and OutcomeText are set once the run has finished.
+	Outcome     Outcome `json:"outcome,omitempty"`
+	OutcomeText string  `json:"outcomeText,omitempty"`
 }
 
 // EventType tells the log stream's reader what an Event carries.
@@ -155,7 +194,7 @@ func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, trig
 		return nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
 	}
 
-	job, err := s.buildJob(cron, plan, triggeredBy)
+	job, err := s.buildJob(cron, plan, triggeredBy, s.jobName(plan.Kind))
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +210,7 @@ func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, trig
 
 // buildJob copies the CronJob's job template, the way `kubectl create job
 // --from=cronjob/...` does, then swaps in the plan's command.
-func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, triggeredBy string) (*batchv1.Job, error) {
+func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, triggeredBy, name string) (*batchv1.Job, error) {
 	spec := *cron.Spec.JobTemplate.Spec.DeepCopy()
 	if len(spec.Template.Spec.Containers) == 0 {
 		return nil, fmt.Errorf("CronJob %s has no containers", cron.Name)
@@ -181,6 +220,7 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 		spec.Template.Spec.Containers[0].Command = plan.Command
 		spec.Template.Spec.Containers[0].Args = plan.Args
 	}
+	setEnv(&spec.Template.Spec.Containers[0], envRun, name)
 
 	// A failed manual run is reported, not retried: a re-run of a scrape that
 	// takes hours is a decision, and the admin panel can make it.
@@ -206,7 +246,7 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      s.jobName(plan.Kind),
+			Name:      name,
 			Namespace: s.namespace,
 			Labels:    labels,
 			Annotations: map[string]string{
@@ -218,6 +258,19 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 		},
 		Spec: spec,
 	}, nil
+}
+
+// setEnv sets one plain env var on the container, replacing any entry of
+// that name -- including the CronJob's downward-API one, which would name the
+// CronJob's own Job rather than this one.
+func setEnv(c *corev1.Container, name, value string) {
+	for i := range c.Env {
+		if c.Env[i].Name == name {
+			c.Env[i] = corev1.EnvVar{Name: name, Value: value}
+			return
+		}
+	}
+	c.Env = append(c.Env, corev1.EnvVar{Name: name, Value: value})
 }
 
 func (s *ScrapeJobService) jobName(kind Kind) string {

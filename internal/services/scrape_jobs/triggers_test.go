@@ -161,3 +161,41 @@ func TestPlanCapsTitles(t *testing.T) {
 	_, err := testCatalogue().Plan(TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: titles})
 	assert.ErrorIs(t, err, ErrInvalidTrigger)
 }
+
+func TestPlanItems(t *testing.T) {
+	c := Catalogue{ScraperCronJob: "anime-scraper"}
+	person := `{"kind":"person","url":"https://myanimelist.net/people/118/Romi_Park","givenName":"Romi","familyName":"Park","type":"voice_actor"}`
+	plan, err := c.Plan(TriggerRequest{
+		Kind:        KindItems,
+		Items:       []string{person, "https://myanimelist.net/character/11/Edward_Elric", "https://myanimelist.net/anime/1"},
+		Data:        []string{"main"},
+		Concurrency: 2,
+		RetryOf:     "scrape-seasonal-20270104-140200-ab12",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, KindItems, plan.Kind)
+	assert.True(t, plan.Scraper)
+	assert.Equal(t, []string{scraperEntrypoint, "items", "--headless", "--limit", "2", "--data", "main", person,
+		"https://myanimelist.net/character/11/Edward_Elric", "https://myanimelist.net/anime/1"}, plan.Args)
+	assert.Equal(t, "Retry of scrape-seasonal-20270104-140200-ab12: 1 anime, 1 character, 1 voice actor", plan.Summary)
+}
+
+func TestPlanItemsRejectsBadInput(t *testing.T) {
+	c := Catalogue{ScraperCronJob: "anime-scraper"}
+	many := make([]string, maxTitles+1)
+	for i := range many {
+		many[i] = "https://myanimelist.net/anime/1"
+	}
+	for name, req := range map[string]TriggerRequest{
+		"none":        {Kind: KindItems},
+		"too many":    {Kind: KindItems, Items: many},
+		"not MAL":     {Kind: KindItems, Items: []string{"https://example.com/anime/1"}},
+		"bad JSON":    {Kind: KindItems, Items: []string{"{nope"}},
+		"season page": {Kind: KindItems, Items: []string{"https://myanimelist.net/anime/season/2027/winter"}},
+		"bad kind":    {Kind: KindItems, Items: []string{`{"kind":"season","url":"https://myanimelist.net/anime/1"}`}},
+		"bad retryOf": {Kind: KindItems, Items: []string{"https://myanimelist.net/anime/1"}, RetryOf: "Not A Run; rm -rf"},
+	} {
+		_, err := c.Plan(req)
+		assert.ErrorIs(t, err, ErrInvalidTrigger, name)
+	}
+}

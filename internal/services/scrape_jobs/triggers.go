@@ -1,6 +1,7 @@
 package scrape_jobs
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -26,6 +27,10 @@ const (
 	KindCollect Kind = "collect"
 	// KindCronJob runs one of the scheduled CronJobs now, unchanged.
 	KindCronJob Kind = "cronjob"
+	// KindItems re-runs chosen pages of any kind -- anime, cast and episode
+	// lists, characters, voice actors, manga -- with the data they were first
+	// queued with: the retry of a run's failed items (scraper `items`).
+	KindItems Kind = "items"
 )
 
 // Scope narrows an anime or manga re-scrape.
@@ -83,6 +88,14 @@ type TriggerRequest struct {
 	// cronjob: which CronJob to run
 	CronJob string `json:"cronJob,omitempty"`
 
+	// items: one per page, each a MAL URL or a JSON object with the url and
+	// the data the scraper first queued it with (see the scraper's `items`).
+	Items []string `json:"items,omitempty"`
+
+	// RetryOf names the run whose failed items this one re-runs, for the
+	// run's summary line.
+	RetryOf string `json:"retryOf,omitempty"`
+
 	// Puppeteer concurrency; defaults to 1, which is what the scheduled
 	// jobs use to stay under MAL's rate limit.
 	Concurrency int `json:"concurrency,omitempty"`
@@ -121,7 +134,23 @@ type Catalogue struct {
 
 // Plan validates req and turns it into a JobPlan.
 func (c Catalogue) Plan(req TriggerRequest) (JobPlan, error) {
+	plan, err := c.plan(req)
+	if err != nil || req.RetryOf == "" {
+		return plan, err
+	}
+	if !runNamePattern.MatchString(req.RetryOf) {
+		return JobPlan{}, invalid("retryOf must be a run name")
+	}
+	plan.Summary = "Retry of " + req.RetryOf + ": " + plan.Summary
+	return plan, nil
+}
+
+var runNamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+func (c Catalogue) plan(req TriggerRequest) (JobPlan, error) {
 	switch req.Kind {
+	case KindItems:
+		return c.planItems(req)
 	case KindSeasonal:
 		return c.planSeasonal(req)
 	case KindYear:
@@ -278,6 +307,102 @@ func (c Catalogue) planCollect(req TriggerRequest) (JobPlan, error) {
 	default:
 		return JobPlan{}, invalid("target must be anime or manga")
 	}
+}
+
+// itemKinds are what the scraper's `items` command can run on its own, with
+// the noun the summary uses.
+var itemKinds = map[string][2]string{
+	"anime":      {"anime", "anime"},
+	"cast":       {"cast list", "cast lists"},
+	"episodes":   {"episode list", "episode lists"},
+	"character":  {"character", "characters"},
+	"person":     {"voice actor", "voice actors"},
+	"manga":      {"manga", "manga"},
+	"manga_cast": {"manga cast list", "manga cast lists"},
+}
+
+var itemKindOrder = []string{"anime", "cast", "episodes", "character", "person", "manga", "manga_cast"}
+
+const maxItemArg = 4 << 10
+
+func (c Catalogue) planItems(req TriggerRequest) (JobPlan, error) {
+	if len(req.Items) == 0 {
+		return JobPlan{}, invalid("items needs at least one item")
+	}
+	if len(req.Items) > maxTitles {
+		return JobPlan{}, invalid("at most %d items per run", maxTitles)
+	}
+	wanted, err := normalizeData(req.Data)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	counts := map[string]int{}
+	args := []string{scraperEntrypoint, "items", "--headless", "--limit", concurrency}
+	args = append(args, dataFlag(wanted)...)
+	for _, item := range req.Items {
+		kind, err := checkItem(item)
+		if err != nil {
+			return JobPlan{}, err
+		}
+		counts[kind]++
+		args = append(args, item)
+	}
+	var parts []string
+	for _, k := range itemKindOrder {
+		if n := counts[k]; n > 0 {
+			noun := itemKinds[k][0]
+			if n != 1 {
+				noun = itemKinds[k][1]
+			}
+			parts = append(parts, fmt.Sprintf("%d %s", n, noun))
+		}
+	}
+	return c.scraperPlan(KindItems, args, strings.Join(parts, ", ")), nil
+}
+
+// checkItem refuses an item the scraper could not run, or one that is not a
+// MAL page, and returns its kind.
+func checkItem(item string) (string, error) {
+	if len(item) > maxItemArg {
+		return "", invalid("item too long")
+	}
+	var spec struct {
+		Kind string `json:"kind"`
+		URL  string `json:"url"`
+	}
+	raw := strings.TrimSpace(item)
+	if strings.HasPrefix(raw, "{") {
+		if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+			return "", invalid("item is not valid JSON")
+		}
+	} else {
+		spec.URL = raw
+	}
+	u, err := url.Parse(spec.URL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.") != "myanimelist.net" {
+		return "", invalid("%q is not a MAL URL", spec.URL)
+	}
+	if spec.Kind == "" {
+		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+		switch {
+		case len(parts) >= 2 && parts[0] == "anime" && malIDPattern.MatchString(parts[1]):
+			spec.Kind = "anime"
+		case len(parts) >= 2 && parts[0] == "manga" && malIDPattern.MatchString(parts[1]):
+			spec.Kind = "manga"
+		case len(parts) >= 2 && parts[0] == "character":
+			spec.Kind = "character"
+		case len(parts) >= 2 && parts[0] == "people":
+			spec.Kind = "person"
+		}
+	}
+	if _, ok := itemKinds[spec.Kind]; !ok {
+		return "", invalid("cannot re-run %q on its own", spec.URL)
+	}
+	return spec.Kind, nil
 }
 
 func (c Catalogue) planCronJob(req TriggerRequest) (JobPlan, error) {
