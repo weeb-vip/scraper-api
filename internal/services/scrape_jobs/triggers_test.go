@@ -1,0 +1,163 @@
+package scrape_jobs
+
+import (
+	"errors"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func testCatalogue() Catalogue {
+	return Catalogue{
+		ScraperCronJob:   "anime-scraper",
+		RunnableCronJobs: []string{"anime-scraper", "anime-scraper-yearly", "tvdb-sync"},
+		ScraperCronJobs:  []string{"anime-scraper", "anime-scraper-yearly"},
+		Now:              func() time.Time { return time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC) },
+	}
+}
+
+func TestPlanBuildsScraperCommands(t *testing.T) {
+	entry := scraperEntrypoint
+	tests := []struct {
+		name    string
+		req     TriggerRequest
+		args    []string
+		summary string
+	}{
+		{
+			name:    "seasonal, lowercase season accepted",
+			req:     TriggerRequest{Kind: KindSeasonal, Season: "winter", Year: 2027},
+			args:    []string{entry, "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"},
+			summary: "Season WINTER_2027",
+		},
+		{
+			name:    "seasonal with data and concurrency",
+			req:     TriggerRequest{Kind: KindSeasonal, Season: "FALL", Year: 2026, Data: []string{"main", "Episodes", "main"}, Concurrency: 3},
+			args:    []string{entry, "seasonal", "--season", "FALL_2026", "--headless", "--limit", "3", "--data", "main,episodes"},
+			summary: "Season FALL_2026 (main, episodes)",
+		},
+		{
+			name:    "year",
+			req:     TriggerRequest{Kind: KindYear, Year: 2025},
+			args:    []string{entry, "year", "2025", "--headless", "--limit", "1"},
+			summary: "Year 2025",
+		},
+		{
+			name:    "all anime, titles only",
+			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeAll, Data: []string{"main"}},
+			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main"},
+			summary: "All anime (main)",
+		},
+		{
+			name:    "new anime",
+			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeNew},
+			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new"},
+			summary: "New anime",
+		},
+		{
+			name:    "anime added recently",
+			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeNew, Days: 7},
+			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new", "--days", "7"},
+			summary: "Anime added in the last 7 days",
+		},
+		{
+			name: "chosen anime: URLs and IDs normalised, options before URLs",
+			req: TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Data: []string{"characters"}, Titles: []string{
+				"https://myanimelist.net/anime/1/Cowboy_Bebop", " 5114 ", "", "https://www.myanimelist.net/anime/1",
+			}},
+			args: []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "characters",
+				"https://myanimelist.net/anime/1", "https://myanimelist.net/anime/5114"},
+			summary: "2 anime titles (characters)",
+		},
+		{
+			name:    "all manga",
+			req:     TriggerRequest{Kind: KindManga, Scope: ScopeAll},
+			args:    []string{entry, "scrape", "manga", "--headless", "--limit", "1"},
+			summary: "All manga",
+		},
+		{
+			name:    "one manga",
+			req:     TriggerRequest{Kind: KindManga, Scope: ScopeTitles, Titles: []string{"https://myanimelist.net/manga/2/Berserk"}},
+			args:    []string{entry, "scrape", "manga", "--headless", "--limit", "1", "https://myanimelist.net/manga/2"},
+			summary: "1 manga title",
+		},
+		{
+			name:    "collect anime links",
+			req:     TriggerRequest{Kind: KindCollect, Target: "anime"},
+			args:    []string{entry, "collect", "--site", "myanimelist", "--headless", "--limit", "1"},
+			summary: "Collect anime links",
+		},
+		{
+			name:    "collect manga links",
+			req:     TriggerRequest{Kind: KindCollect, Target: "manga", Pages: 20},
+			args:    []string{entry, "collect", "manga", "--headless", "--limit", "1", "--pages", "20"},
+			summary: "Collect manga links (20 pages)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := testCatalogue().Plan(tt.req)
+			require.NoError(t, err)
+			assert.Equal(t, "anime-scraper", plan.BaseCronJob)
+			assert.Equal(t, []string{"node"}, plan.Command)
+			assert.Equal(t, tt.args, plan.Args)
+			assert.Equal(t, tt.summary, plan.Summary)
+			assert.True(t, plan.Scraper)
+		})
+	}
+}
+
+func TestPlanCronJob(t *testing.T) {
+	plan, err := testCatalogue().Plan(TriggerRequest{Kind: KindCronJob, CronJob: "tvdb-sync"})
+	require.NoError(t, err)
+	assert.Equal(t, "tvdb-sync", plan.BaseCronJob)
+	assert.Nil(t, plan.Command, "keeps the CronJob's own command")
+	assert.Nil(t, plan.Args)
+	assert.False(t, plan.Scraper, "tvdb-sync does not crawl MAL")
+
+	plan, err = testCatalogue().Plan(TriggerRequest{Kind: KindCronJob, CronJob: "anime-scraper-yearly"})
+	require.NoError(t, err)
+	assert.True(t, plan.Scraper)
+}
+
+func TestPlanRejectsBadInput(t *testing.T) {
+	tests := []struct {
+		name string
+		req  TriggerRequest
+	}{
+		{"unknown kind", TriggerRequest{Kind: "rm -rf"}},
+		{"bad season", TriggerRequest{Kind: KindSeasonal, Season: "AUTUMN", Year: 2027}},
+		{"year too far ahead", TriggerRequest{Kind: KindSeasonal, Season: "WINTER", Year: 2029}},
+		{"year too early", TriggerRequest{Kind: KindYear, Year: 1900}},
+		{"missing scope", TriggerRequest{Kind: KindAnime}},
+		{"bad data", TriggerRequest{Kind: KindAnime, Scope: ScopeAll, Data: []string{"images"}}},
+		{"days out of range", TriggerRequest{Kind: KindAnime, Scope: ScopeNew, Days: 1000}},
+		{"concurrency too high", TriggerRequest{Kind: KindAnime, Scope: ScopeAll, Concurrency: 50}},
+		{"no titles", TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: []string{" "}}},
+		{"not MAL", TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: []string{"https://anilist.co/anime/1"}}},
+		{"manga URL for anime", TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: []string{"https://myanimelist.net/manga/2"}}},
+		{"option smuggled as title", TriggerRequest{Kind: KindManga, Scope: ScopeTitles, Titles: []string{"--file=/etc/passwd"}}},
+		{"manga has no new scope", TriggerRequest{Kind: KindManga, Scope: ScopeNew}},
+		{"manga has no data", TriggerRequest{Kind: KindManga, Scope: ScopeAll, Data: []string{"main"}}},
+		{"bad collect target", TriggerRequest{Kind: KindCollect, Target: "users"}},
+		{"cronjob not allowed", TriggerRequest{Kind: KindCronJob, CronJob: "debezium"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := testCatalogue().Plan(tt.req)
+			assert.True(t, errors.Is(err, ErrInvalidTrigger), "got %v", err)
+		})
+	}
+}
+
+func TestPlanCapsTitles(t *testing.T) {
+	titles := make([]string, maxTitles+1)
+	for i := range titles {
+		titles[i] = strconv.Itoa(i + 1)
+	}
+	_, err := testCatalogue().Plan(TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: titles})
+	assert.ErrorIs(t, err, ErrInvalidTrigger)
+}
