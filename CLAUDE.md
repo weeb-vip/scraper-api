@@ -101,6 +101,8 @@ The application uses JSON configuration files in the `config/` directory. Config
 
 The GraphQL schema includes `@Authenticated` directives on protected endpoints. Authentication middleware is implemented in the HTTP layer.
 
+`@hasRole(role: "admin")` on a field restricts it to users whose gateway-set `x-user-roles` header carries that role (UNAUTHORIZED without a user, FORBIDDEN without the role); implemented in `internal/directives/hasrole.go`.
+
 ## Database Schema
 
 Key entities:

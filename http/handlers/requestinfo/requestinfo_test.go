@@ -78,4 +78,45 @@ func TestHandler(t *testing.T) {
 		})
 		requestinfo.Handler()(f).ServeHTTP(httptest.NewRecorder(), req)
 	})
+
+	t.Run("parses roles from x-user-roles", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			header string
+			want   []string
+		}{
+			{"missing header", "", nil},
+			{"single role", "admin", []string{"admin"}},
+			{"several roles", "admin,moderator", []string{"admin", "moderator"}},
+			{"spaces and case", " Admin , MODERATOR ", []string{"admin", "moderator"}},
+			{"empty entries dropped", ",admin,, ,", []string{"admin"}},
+			{"only separators", " , ,", nil},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req, _ := http.NewRequest("GET", "/graphql", nil)
+				if tc.header != "" {
+					req.Header.Add("x-user-roles", tc.header)
+				}
+
+				f := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					info := requestinfo.FromContext(request.Context())
+					assert.Equal(t, tc.want, info.Roles)
+				})
+				requestinfo.Handler()(f).ServeHTTP(httptest.NewRecorder(), req)
+			})
+		}
+	})
+}
+
+func TestRequestInfo_HasRole(t *testing.T) {
+	info := requestinfo.RequestInfo{Roles: []string{"admin", "moderator"}}
+
+	assert.True(t, info.HasRole("admin"))
+	assert.True(t, info.HasRole(" Admin "))
+	assert.True(t, info.HasRole("MODERATOR"))
+	assert.False(t, info.HasRole("owner"))
+	assert.False(t, info.HasRole(""))
+	assert.False(t, requestinfo.RequestInfo{}.HasRole("admin"))
 }

@@ -19,3 +19,7 @@ ensures a user is logged in to access a particular field
 """
 directive @scoped(scope: String!) on FIELD_DEFINITION | ENUM_VALUE
 directive @Authenticated on FIELD_DEFINITION
+"""
+restricts a field to users whose verified token carries the given role (e.g. "admin")
+"""
+directive @hasRole(role: String!) on FIELD_DEFINITION

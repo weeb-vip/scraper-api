@@ -36,7 +36,24 @@ func getRequestInfoFromRequest(request *http.Request) RequestInfo {
 		UserType:  getUserType(getNillableHeaderValue(request, "x-user-id")),
 		RemoteIP:  getNillableHeaderValue(request, "x-remote-ip"),
 		UserAgent: getNillableHeaderValue(request, "x-user-agent"),
+		Roles:     getRoles(request.Header.Get("x-user-roles")),
 	}
+}
+
+// getRoles parses the comma-separated x-user-roles header set by
+// gateway-proxy from a verified token. Names are trimmed and lowercased;
+// empty entries are dropped. A missing header yields no roles.
+func getRoles(header string) []string {
+	var roles []string
+
+	for _, role := range strings.Split(header, ",") {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != "" {
+			roles = append(roles, role)
+		}
+	}
+
+	return roles
 }
 func getUserType(userID *string) *UserType {
 	if userID == nil {
