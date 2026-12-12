@@ -22,7 +22,9 @@ type ConsumerConfig struct {
 	// nats-streams chart applies the same limits to an existing one.
 	MaxAge   time.Duration
 	MaxBytes int64
-	// Batch is how many messages to fold at once.
+	// Batch is how many messages to fold at once (default 1000). Larger
+	// batches mean fewer transactions: the fold keeps up with thousands of
+	// events a second this way.
 	Batch int
 }
 
@@ -66,20 +68,20 @@ func consumeOnce(ctx context.Context, cfg ConsumerConfig, handle Handle, healthy
 	if err != nil {
 		return err
 	}
+	batch := cfg.Batch
+	if batch <= 0 {
+		batch = 1000
+	}
 	cons, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
 		Durable:       cfg.Durable,
 		FilterSubject: cfg.Subject,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		AckWait:       time.Minute,
-		MaxAckPending: 5000,
+		MaxAckPending: max(5000, 2*batch),
 	})
 	if err != nil {
 		return err
-	}
-	batch := cfg.Batch
-	if batch <= 0 {
-		batch = 250
 	}
 	for ctx.Err() == nil {
 		msgs, err := cons.Fetch(batch, jetstream.FetchMaxWait(2*time.Second))

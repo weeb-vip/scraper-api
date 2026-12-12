@@ -27,6 +27,9 @@ type ScrapeProgressConfig struct {
 	Subject string `default:"scrape.runs.>" env:"NATSSCRAPESUBJECT"`
 	// Consumer is the durable consumer every replica shares.
 	Consumer string `default:"scraper-api-scrape-progress" env:"NATSSCRAPECONSUMER"`
+	// Batch is how many events to fetch and fold in one transaction. A run
+	// queues tens of thousands of items in its first seconds.
+	Batch int `default:"1000" env:"SCRAPE_PROGRESS_BATCH"`
 	// RetentionDays keeps a run's items this long after it was last updated.
 	RetentionDays int `default:"30" env:"SCRAPE_PROGRESS_RETENTION_DAYS"`
 }

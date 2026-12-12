@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,7 +23,8 @@ type FoldFunc func(run *ScrapeRun, items map[string]*ScrapeRunItem) ([]*ScrapeRu
 // ScrapeProgressRepositoryImpl stores runs and their items.
 type ScrapeProgressRepositoryImpl interface {
 	// Fold runs fn in one transaction, with the run's row locked, so two
-	// replicas folding the same run take turns.
+	// replicas folding the same run take turns. It keeps every item's
+	// Children and ProblemsBelow in step with what fn changed.
 	Fold(ctx context.Context, runName string, itemIDs []string, fn FoldFunc) error
 	GetRun(ctx context.Context, name string) (*ScrapeRun, error)
 	GetRuns(ctx context.Context, names []string) (map[string]*ScrapeRun, error)
@@ -34,7 +36,9 @@ type ScrapeProgressRepositoryImpl interface {
 	Buckets(ctx context.Context, run string, start time.Time, stepSeconds int) ([]Bucket, error)
 	// WindowCounts: items queued, and items finished, after since.
 	WindowCounts(ctx context.Context, run string, since time.Time) (queued int, finished int, err error)
-	ListItems(ctx context.Context, run string, q ItemQuery) ([]ItemRow, error)
+	ListItems(ctx context.Context, run string, q ItemQuery) (*ItemPage, error)
+	// ChildKinds counts an item's direct children by kind.
+	ChildKinds(ctx context.Context, run, id string) (map[string]int, error)
 	Subtrees(ctx context.Context, run string, ids []string, filter ItemFilter) (map[string]Subtree, error)
 	GetItems(ctx context.Context, run string, ids []string) ([]ScrapeRunItem, error)
 	// ItemsSince returns items changed by events after seq, oldest change first.
@@ -69,11 +73,120 @@ func observe(start time.Time, table string, method metrics_lib.DatabaseMetricMet
 
 const saveBatch = 500
 
+// runParam is the run in a fold's statements. A run the table's statistics
+// have not seen yet -- every run, while its first burst is folded -- looks
+// like a handful of rows, and the planner then reads the whole run to find
+// a few items by key, on every batch. As a sub-select its value is unknown
+// to the planner, which then goes by key.
+const runParam = "(SELECT ?::text)"
+
+// savedColumns is what saving an item over its row writes: all but the key
+// and the counters, which only Fold's recount sets.
+var savedColumns = []string{
+	"kind", "parent_id", "path", "depth", "label", "url", "data", "state", "attempt", "max_attempts",
+	"worker", "queued_at", "queue_seq", "started_at", "finished_at", "duration_ms", "error", "error_class",
+	"warnings", "attempts", "last_seq",
+}
+
+// IsProblem: the state counts towards ProblemsBelow of the items above.
+func IsProblem(state string) bool { return state == StateFailed || state == StateRetrying }
+
+// Ancestors are the ids above an item, the top first, from its path.
+func Ancestors(path string) []string {
+	parts := strings.Split(path, "/")
+	return parts[:len(parts)-1]
+}
+
+// placement is where an item sits in its run's tree, and whether it counts
+// towards the ProblemsBelow of the items above it.
+type placement struct {
+	parent  string
+	path    string
+	depth   int
+	problem bool
+}
+
+func placementOf(it *ScrapeRunItem) placement {
+	p := placement{path: it.Path, depth: it.Depth, problem: IsProblem(it.State)}
+	if it.ParentID != nil {
+		p.parent = *it.ParentID
+	}
+	return p
+}
+
+// Move is an item whose path changed: what was below its old path moves
+// below the new one.
+type Move struct {
+	From, To string
+	Depth    int // added to the depth of everything moved
+}
+
+// Recounts works out what a fold that took items from before (absent: new)
+// to changed disturbed: the items whose counters need counting again, and
+// the subtrees to move. A new item sat at its bare id -- where items queued
+// below it before it was known put themselves.
+func Recounts(before map[string]placement, changed []*ScrapeRunItem) ([]string, []Move) {
+	seen := map[string]bool{}
+	var ids []string
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	var moves []Move
+	for _, it := range changed {
+		now := placementOf(it)
+		was, existed := before[it.ID]
+		if !existed {
+			was = placement{path: it.ID}
+			add(it.ID)
+		}
+		if was.parent != now.parent {
+			add(was.parent)
+			add(now.parent)
+		}
+		if was.path != now.path {
+			moves = append(moves, Move{From: was.path, To: now.path, Depth: now.depth - was.depth})
+		}
+		if was.path != now.path || was.problem != now.problem {
+			for _, a := range Ancestors(was.path) {
+				add(a)
+			}
+			for _, a := range Ancestors(now.path) {
+				add(a)
+			}
+		}
+	}
+	return ids, moves
+}
+
+// analyzeAt are the run sizes, in events, at which a fold has the table's
+// statistics brought up to date: a new run's first burst can outgrow what
+// they say long before autovacuum looks, and the planner then reads the
+// whole run for a few rows. Crossing each costs one ANALYZE (a sample, so
+// quick however big the table).
+var analyzeAt = []int64{1_000, 10_000, 100_000}
+
 func (r *ScrapeProgressRepository) Fold(ctx context.Context, runName string, itemIDs []string, fn FoldFunc) (err error) {
 	start := time.Now()
 	defer func() { observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodUpdate, err) }()
 
+	var seqBefore, seqAfter int64
+	defer func() {
+		for _, at := range analyzeAt {
+			if err == nil && seqBefore < at && seqAfter >= at {
+				// Best effort: stale statistics are slow, not wrong.
+				_ = r.db.DB.WithContext(ctx).Exec("ANALYZE scrape_run_item").Error
+				return
+			}
+		}
+	}()
 	return r.db.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A fold's statements are many and small; compiling them is not worth it.
+		if err := tx.Exec("SET LOCAL jit = off").Error; err != nil {
+			return err
+		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
 			Create(&ScrapeRun{Name: runName, CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
 			return err
@@ -83,31 +196,150 @@ func (r *ScrapeProgressRepository) Fold(ctx context.Context, runName string, ite
 			return err
 		}
 		items := map[string]*ScrapeRunItem{}
+		before := map[string]placement{}
 		if len(itemIDs) > 0 {
 			var rows []ScrapeRunItem
-			if err := tx.Where("run_name = ? AND id IN ?", runName, itemIDs).Find(&rows).Error; err != nil {
+			if err := tx.Where("run_name = "+runParam+" AND id IN ?", runName, itemIDs).Find(&rows).Error; err != nil {
 				return err
 			}
 			for i := range rows {
 				items[rows[i].ID] = &rows[i]
+				before[rows[i].ID] = placementOf(&rows[i])
 			}
 		}
+		seqBefore = run.LastSeq
 		changed, err := fn(&run, items)
 		if err != nil {
 			return err
 		}
+		seqAfter = run.LastSeq
 		run.UpdatedAt = time.Now()
 		if err := tx.Save(&run).Error; err != nil {
 			return err
 		}
+		upsert := clause.OnConflict{
+			Columns:   []clause.Column{{Name: "run_name"}, {Name: "id"}},
+			DoUpdates: clause.AssignmentColumns(savedColumns),
+		}
 		for i := 0; i < len(changed); i += saveBatch {
 			end := min(i+saveBatch, len(changed))
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(changed[i:end]).Error; err != nil {
+			if err := tx.Clauses(upsert).Create(changed[i:end]).Error; err != nil {
 				return err
 			}
 		}
-		return nil
+		ids, moves := Recounts(before, changed)
+		if err := move(tx, runName, moves); err != nil {
+			return err
+		}
+		return recount(tx, runName, ids)
 	})
+}
+
+// The fold's multi-row reads go one lookup per key or path (LATERAL ...
+// OFFSET 0 keeps the planner from making that one scan of the whole run),
+// and its writes go by key, from a VALUES list -- and only for rows that
+// change, which during a burst of new items is next to none.
+
+// setByID sets columns of the run's items from rows of (id, values...).
+func setByID(tx *gorm.DB, run string, columns []string, types []string, rows [][]any) error {
+	const chunk = 500
+	sets := make([]string, len(columns))
+	for i, c := range columns {
+		sets[i] = c + " = v." + c
+	}
+	placeholder := "(?"
+	for _, t := range types {
+		placeholder += ", ?::" + t
+	}
+	placeholder += ")"
+	for i := 0; i < len(rows); i += chunk {
+		part := rows[i:min(i+chunk, len(rows))]
+		values := make([]string, len(part))
+		args := make([]any, 0, len(part)*(len(columns)+1)+1)
+		for j, row := range part {
+			values[j] = placeholder
+			args = append(args, row...)
+		}
+		args = append(args, run)
+		err := tx.Exec(`
+			UPDATE scrape_run_item p SET `+strings.Join(sets, ", ")+`
+			FROM (VALUES `+strings.Join(values, ", ")+`) AS v(id, `+strings.Join(columns, ", ")+`)
+			WHERE p.run_name = `+runParam+` AND p.id = v.id`, args...).Error
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// move re-paths what was queued below items before their place in the tree
+// was known.
+func move(tx *gorm.DB, run string, moves []Move) error {
+	var rows [][]any
+	for i := 0; i < len(moves); i += 1000 {
+		chunk := moves[i:min(i+1000, len(moves))]
+		values := make([]string, len(chunk))
+		args := make([]any, 0, 3*len(chunk)+1)
+		for j, m := range chunk {
+			values[j] = "(?::text, ?::text, ?::int)"
+			args = append(args, m.From, m.To, m.Depth)
+		}
+		args = append(args, run)
+		var found []struct {
+			ID    string
+			Path  string
+			Depth int
+		}
+		err := tx.Raw(`
+			SELECT x.id, m.dst || substr(x.path, char_length(m.src) + 1) AS path, x.depth + m.dd AS depth
+			FROM (VALUES `+strings.Join(values, ", ")+`) AS m(src, dst, dd)
+			CROSS JOIN LATERAL (
+				SELECT x.id, x.path, x.depth FROM scrape_run_item x
+				WHERE x.run_name = `+runParam+` AND x.path ~>~ (m.src || '/') AND x.path ~<~ (m.src || '0')
+				OFFSET 0
+			) x`, args...).Scan(&found).Error
+		if err != nil {
+			return err
+		}
+		for _, f := range found {
+			rows = append(rows, []any{f.ID, f.Path, f.Depth})
+		}
+	}
+	return setByID(tx, run, []string{"path", "depth"}, []string{"text", "int"}, rows)
+}
+
+// recount counts the items' Children and ProblemsBelow again, and writes
+// those that changed. Problems are counted along an index of just the
+// failed and retrying items, so even a season page with 100k items below it
+// is cheap to count.
+func recount(tx *gorm.DB, run string, ids []string) error {
+	var rows [][]any
+	for i := 0; i < len(ids); i += 1000 {
+		chunk := ids[i:min(i+1000, len(ids))]
+		var found []struct {
+			ID            string
+			Children      int
+			ProblemsBelow int
+			C             int
+			PB            int
+		}
+		err := tx.Raw(`
+			SELECT x.id, x.children, x.problems_below,
+				(SELECT count(*) FROM scrape_run_item c WHERE c.run_name = x.run_name AND c.parent_id = x.id) AS c,
+				(SELECT count(*) FROM scrape_run_item d WHERE `+below("d", "x")+` AND d.state IN ('failed', 'retrying')) AS pb
+			FROM scrape_run_item x WHERE x.run_name = `+runParam+` AND x.id IN ?`, run, chunk).Scan(&found).Error
+		if err != nil {
+			return err
+		}
+		for _, f := range found {
+			if f.Children != f.C || f.ProblemsBelow != f.PB {
+				rows = append(rows, []any{f.ID, f.C, f.PB})
+			}
+		}
+	}
+	// A steady order, so two folds touching the same items lock them alike.
+	sort.Slice(rows, func(a, b int) bool { return rows[a][0].(string) < rows[b][0].(string) })
+	return setByID(tx, run, []string{"children", "problems_below"}, []string{"int", "int"}, rows)
 }
 
 func (r *ScrapeProgressRepository) GetRun(ctx context.Context, name string) (*ScrapeRun, error) {
@@ -264,31 +496,47 @@ func match(a string, f ItemFilter) (string, []any) {
 
 const rankSQL = `CASE i.state WHEN 'failed' THEN 0 WHEN 'retrying' THEN 1 WHEN 'running' THEN 2 WHEN 'partial' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END`
 
+// Sorts are the orders ListItems knows. Each ends in i.id so pages are stable.
+var Sorts = map[string]string{
+	// Items with failures or retries in or below them first, then by their
+	// own state, then in queue order.
+	"problems": `(CASE WHEN i.state IN ('failed', 'retrying') THEN 1 ELSE 0 END + i.problems_below) DESC, ` + rankSQL + `, i.queue_seq, i.id`,
+	"queue":    `CASE WHEN i.state = 'running' THEN 0 WHEN i.state IN ('queued', 'retrying') THEN 1 ELSE 2 END, i.queue_seq, i.id`,
+	"recent":   `i.queued_at DESC, i.queue_seq DESC, i.id`,
+	"az":       `lower(i.label), i.id`,
+	// What is happening: running (latest started first), then retrying,
+	// then finished (latest first), then the queue in queue order.
+	"active": `CASE i.state WHEN 'running' THEN 0 WHEN 'retrying' THEN 1 WHEN 'queued' THEN 3 ELSE 2 END,
+		(CASE WHEN i.state = 'running' THEN i.started_at END) DESC NULLS LAST,
+		(CASE WHEN i.state IN ('ok', 'partial', 'failed') THEN i.finished_at END) DESC NULLS LAST,
+		i.queue_seq, i.id`,
+	// Latest finished first; what has not finished after, in queue order.
+	"finished": `(CASE WHEN i.state IN ('ok', 'partial', 'failed') THEN i.finished_at END) DESC NULLS LAST, i.queue_seq, i.id`,
+	"slowest":  `i.duration_ms DESC, i.queue_seq, i.id`,
+}
+
+// DefaultSort is the order of a query that names none.
+const DefaultSort = "problems"
+
 func orderBy(sort string) string {
-	switch sort {
-	case "queue":
-		return `CASE WHEN i.state = 'running' THEN 0 WHEN i.state IN ('queued', 'retrying') THEN 1 ELSE 2 END, i.queue_seq, i.id`
-	case "recent":
-		return `i.queued_at DESC, i.queue_seq DESC, i.id`
-	case "az":
-		return `lower(i.label), i.id`
-	default:
-		// Items with failures or retries below them first, then by their own
-		// state, then in queue order.
-		return `(CASE WHEN i.state IN ('failed', 'retrying') THEN 1 ELSE 0 END
-			+ (SELECT count(*) FROM scrape_run_item d WHERE ` + below("d", "i") + ` AND d.state IN ('failed', 'retrying'))) DESC,
-			` + rankSQL + `, i.queue_seq, i.id`
+	if o, ok := Sorts[sort]; ok {
+		return o
 	}
+	return Sorts[DefaultSort]
 }
 
 const itemColumns = `i.run_name, i.id, i.kind, i.parent_id, i.path, i.depth, i.label, i.url, i.data, i.state,
 	i.attempt, i.max_attempts, i.worker, i.queued_at, i.queue_seq, i.started_at, i.finished_at, i.duration_ms,
-	i.error, i.error_class, i.warnings, i.attempts, i.last_seq`
+	i.error, i.error_class, i.warnings, i.attempts, i.last_seq, i.children, i.problems_below`
 
-func (r *ScrapeProgressRepository) ListItems(ctx context.Context, run string, q ItemQuery) ([]ItemRow, error) {
+func (r *ScrapeProgressRepository) ListItems(ctx context.Context, run string, q ItemQuery) (page *ItemPage, err error) {
 	start := time.Now()
+	defer func() { observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err) }()
 	matchI, matchArgs := match("i", q.Filter)
 
+	// with is a prefix the page and its count share; its arguments go first.
+	with := ""
+	var withArgs []any
 	where := []string{"i.run_name = ?"}
 	args := []any{run}
 	if q.Parent != nil {
@@ -299,12 +547,23 @@ func (r *ScrapeProgressRepository) ListItems(ctx context.Context, run string, q 
 			args = append(args, *q.Parent)
 		}
 	}
+	matches := matchI
+	matchesArgs := matchArgs
 	if q.Filter.Active() {
 		if q.Parent != nil {
+			// The matching items, and those with something matching below
+			// them: the ancestors of every match, found in one pass over
+			// the run rather than a look below every row.
 			matchD, matchDArgs := match("d", q.Filter)
-			where = append(where, "("+matchI+" OR EXISTS (SELECT 1 FROM scrape_run_item d WHERE "+below("d", "i")+" AND "+matchD+"))")
-			args = append(args, matchArgs...)
-			args = append(args, matchDArgs...)
+			with = `WITH m AS MATERIALIZED (
+					SELECT d.id, d.path FROM scrape_run_item d WHERE d.run_name = ? AND ` + matchD + `
+				), hit AS (
+					SELECT id FROM m
+					UNION SELECT a.id FROM m, unnest(string_to_array(m.path, '/')) AS a(id) WHERE a.id <> m.id
+				) `
+			withArgs = append([]any{run}, matchDArgs...)
+			where = append(where, "i.id IN (SELECT id FROM hit)")
+			matches, matchesArgs = "i.id IN (SELECT id FROM m)", nil
 		} else {
 			where = append(where, matchI)
 			args = append(args, matchArgs...)
@@ -314,29 +573,112 @@ func (r *ScrapeProgressRepository) ListItems(ctx context.Context, run string, q 
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
+	offset := max(q.Offset, 0)
+	cond := strings.Join(where, " AND ")
 
-	sql := `
-		WITH q AS (
-			SELECT id, row_number() OVER (ORDER BY queue_seq, id) AS pos
-			FROM scrape_run_item WHERE run_name = ? AND state IN ('queued', 'retrying')
+	tx := r.db.DB.WithContext(ctx)
+	page = &ItemPage{}
+	all := append(append(append([]any{}, withArgs...), matchesArgs...), args...)
+	all = append(all, limit, offset)
+	err = tx.Raw(with+`SELECT `+itemColumns+`, `+matches+` AS matches
+		FROM scrape_run_item i WHERE `+cond+`
+		ORDER BY `+orderBy(q.Sort)+`
+		LIMIT ? OFFSET ?`, all...).Scan(&page.Rows).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(page.Rows) < limit && (len(page.Rows) > 0 || offset == 0) {
+		// The last page: the total needs no count.
+		page.Total = offset + len(page.Rows)
+	} else {
+		var total int64
+		countArgs := append(append([]any{}, withArgs...), args...)
+		if err = tx.Raw(with+`SELECT count(*) FROM scrape_run_item i WHERE `+cond, countArgs...).Scan(&total).Error; err != nil {
+			return nil, err
+		}
+		page.Total = int(total)
+	}
+	if err = r.queuePositions(tx, run, page.Rows); err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+// queuePositions sets QueuePosition on the queued and retrying rows: one
+// count of the queue ahead of the first of them, then a walk of the queue
+// from there to the last, both along the queue index -- never the whole
+// queue unless the rows span it.
+func (r *ScrapeProgressRepository) queuePositions(tx *gorm.DB, run string, rows []ItemRow) error {
+	var waiting []*ItemRow
+	for i := range rows {
+		if rows[i].State == StateQueued || rows[i].State == StateRetrying {
+			waiting = append(waiting, &rows[i])
+		}
+	}
+	if len(waiting) == 0 {
+		return nil
+	}
+	sort.Slice(waiting, func(a, b int) bool {
+		if waiting[a].QueueSeq != waiting[b].QueueSeq {
+			return waiting[a].QueueSeq < waiting[b].QueueSeq
+		}
+		return waiting[a].ID < waiting[b].ID
+	})
+	first, last := waiting[0], waiting[len(waiting)-1]
+	ids := make([]string, len(waiting))
+	for i, w := range waiting {
+		ids[i] = w.ID
+	}
+	var found []struct {
+		ID  string
+		Pos int
+	}
+	err := tx.Raw(`
+		WITH ahead AS (
+			SELECT count(*) AS n FROM scrape_run_item
+			WHERE run_name = ? AND state IN ('queued', 'retrying') AND (queue_seq, id) < (?, ?)
 		)
-		SELECT ` + itemColumns + `,
-			q.pos AS queue_position,
-			(SELECT count(*) FROM scrape_run_item c WHERE c.run_name = i.run_name AND c.parent_id = i.id) AS children,
-			` + matchI + ` AS matches,
-			count(*) OVER () AS total
-		FROM scrape_run_item i LEFT JOIN q ON q.id = i.id
-		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY ` + orderBy(q.Sort) + `
-		LIMIT ? OFFSET ?`
-	all := append([]any{run}, matchArgs...)
-	all = append(all, args...)
-	all = append(all, limit, max(q.Offset, 0))
+		SELECT t.id, (SELECT n FROM ahead) + t.rn AS pos FROM (
+			SELECT id, row_number() OVER (ORDER BY queue_seq, id) AS rn
+			FROM scrape_run_item
+			WHERE run_name = ? AND state IN ('queued', 'retrying')
+				AND (queue_seq, id) >= (?, ?) AND (queue_seq, id) <= (?, ?)
+		) t WHERE t.id IN ?`,
+		run, first.QueueSeq, first.ID,
+		run, first.QueueSeq, first.ID, last.QueueSeq, last.ID, ids).Scan(&found).Error
+	if err != nil {
+		return err
+	}
+	pos := make(map[string]int, len(found))
+	for _, f := range found {
+		pos[f.ID] = f.Pos
+	}
+	for _, w := range waiting {
+		if p, ok := pos[w.ID]; ok {
+			w.QueuePosition = &p
+		}
+	}
+	return nil
+}
 
-	var rows []ItemRow
-	err := r.db.DB.WithContext(ctx).Raw(sql, all...).Scan(&rows).Error
+func (r *ScrapeProgressRepository) ChildKinds(ctx context.Context, run, id string) (map[string]int, error) {
+	start := time.Now()
+	var rows []struct {
+		Kind string
+		N    int
+	}
+	err := r.db.DB.WithContext(ctx).Raw(`
+		SELECT kind, count(*) AS n FROM scrape_run_item
+		WHERE run_name = ? AND parent_id = ? GROUP BY kind`, run, id).Scan(&rows).Error
 	observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err)
-	return rows, err
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]int, len(rows))
+	for _, row := range rows {
+		out[row.Kind] = row.N
+	}
+	return out, nil
 }
 
 func (r *ScrapeProgressRepository) Subtrees(ctx context.Context, run string, ids []string, filter ItemFilter) (map[string]Subtree, error) {
@@ -356,7 +698,10 @@ func (r *ScrapeProgressRepository) Subtrees(ctx context.Context, run string, ids
 	args = append(args, run, ids)
 	err := r.db.DB.WithContext(ctx).Raw(`
 		SELECT p.id, d.state, count(*) AS n, count(*) FILTER (WHERE `+matchD+`) AS matching
-		FROM scrape_run_item p JOIN scrape_run_item d ON `+below("d", "p")+`
+		FROM scrape_run_item p
+		CROSS JOIN LATERAL (
+			SELECT d.kind, d.state, d.label, d.url FROM scrape_run_item d WHERE `+below("d", "p")+` OFFSET 0
+		) d
 		WHERE p.run_name = ? AND p.id IN ?
 		GROUP BY p.id, d.state`, args...).Scan(&rows).Error
 	observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err)
@@ -386,22 +731,19 @@ func (r *ScrapeProgressRepository) GetItems(ctx context.Context, run string, ids
 	return items, err
 }
 
-func (r *ScrapeProgressRepository) ItemsSince(ctx context.Context, run string, seq int64, limit int) ([]ItemRow, error) {
+func (r *ScrapeProgressRepository) ItemsSince(ctx context.Context, run string, seq int64, limit int) (rows []ItemRow, err error) {
 	start := time.Now()
-	var rows []ItemRow
-	err := r.db.DB.WithContext(ctx).Raw(`
-		WITH q AS (
-			SELECT id, row_number() OVER (ORDER BY queue_seq, id) AS pos
-			FROM scrape_run_item WHERE run_name = ? AND state IN ('queued', 'retrying')
-		)
-		SELECT `+itemColumns+`, q.pos AS queue_position,
-			(SELECT count(*) FROM scrape_run_item c WHERE c.run_name = i.run_name AND c.parent_id = i.id) AS children,
-			TRUE AS matches, 0 AS total
-		FROM scrape_run_item i LEFT JOIN q ON q.id = i.id
+	defer func() { observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err) }()
+	tx := r.db.DB.WithContext(ctx)
+	err = tx.Raw(`
+		SELECT `+itemColumns+`, TRUE AS matches
+		FROM scrape_run_item i
 		WHERE i.run_name = ? AND i.last_seq > ?
-		ORDER BY i.last_seq LIMIT ?`, run, run, seq, limit).Scan(&rows).Error
-	observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err)
-	return rows, err
+		ORDER BY i.last_seq LIMIT ?`, run, seq, limit).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, r.queuePositions(tx, run, rows)
 }
 
 func (r *ScrapeProgressRepository) FailedItems(ctx context.Context, run string, ids []string) ([]ScrapeRunItem, error) {

@@ -83,6 +83,7 @@ func startScrapeProgress(ctx context.Context, conf config.Config) scrape_progres
 		Durable:  pc.Consumer,
 		MaxAge:   7 * 24 * time.Hour,
 		MaxBytes: 256 << 20, // as nats-streams sets it (weeb-argocd)
+		Batch:    pc.Batch,
 	}, func(ctx context.Context, payloads [][]byte) error {
 		events, bad := scrape_progress.DecodeBatch(payloads)
 		for _, err := range bad {

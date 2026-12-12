@@ -144,3 +144,34 @@ func TestDecodeEvent(t *testing.T) {
 	assert.Len(t, events, 1)
 	assert.Len(t, errs, 1)
 }
+
+func TestFoldWithoutItemQueued(t *testing.T) {
+	// The scraper dropped the item.queued events: what follows still makes
+	// an item, from what each event carries.
+	_, items := fold([]Event{
+		{Ev: EvItemStarted, Run: "r", Seq: 3, Ts: at(1), ID: "manga:7", Worker: 2, Attempt: 1},
+		{Ev: EvItemFinished, Run: "r", Seq: 4, Ts: at(3), ID: "manga:7", Attempt: 1, Outcome: "ok", Ms: 2000, Label: "Seven"},
+		{Ev: EvItemFailed, Run: "r", Seq: 5, Ts: at(4), ID: "character:9", Kind: "character", Parent: sp("manga:7"), Attempt: 3, Error: "gone", ErrorClass: "other"},
+		{Ev: EvItemFailed, Run: "r", Seq: 6, Ts: at(5), ID: "nokind", Attempt: 1, WillRetry: true},
+	})
+	m := items["manga:7"]
+	require.NotNil(t, m)
+	assert.Equal(t, "manga", m.Kind, "from the id")
+	assert.Equal(t, repo.StateOK, m.State)
+	assert.Equal(t, "Seven", m.Label)
+	assert.Equal(t, "manga:7", m.Path)
+	assert.Equal(t, t0.Add(1*time.Second), *m.StartedAt)
+	assert.Equal(t, int64(4), m.LastSeq)
+
+	c := items["character:9"]
+	require.NotNil(t, c)
+	assert.Equal(t, repo.StateFailed, c.State)
+	assert.Equal(t, "manga:7/character:9", c.Path, "under the parent the event names")
+	assert.Equal(t, 1, c.Depth)
+	assert.Equal(t, 3, c.MaxAttempts)
+
+	n := items["nokind"]
+	assert.Equal(t, "nokind", n.Kind)
+	assert.Equal(t, repo.StateRetrying, n.State)
+	assert.Equal(t, "{}", n.Data)
+}

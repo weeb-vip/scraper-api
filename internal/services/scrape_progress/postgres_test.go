@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"testing"
@@ -19,6 +20,9 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// migrations are the scrape progress migrations, oldest first.
+var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale"}
+
 // Runs the repository's SQL against a real Postgres. Set
 // SCRAPE_PROGRESS_TEST_DSN to a scratch database, e.g.
 // "host=127.0.0.1 port=5432 user=postgres dbname=progress_test sslmode=disable".
@@ -30,12 +34,15 @@ func testService(t *testing.T) (*ScrapeProgressService, *gorm.DB) {
 	}
 	gdb, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	down, err := os.ReadFile("../../../db/migrations/20261212000000_scrape_progress.down.sql")
-	require.NoError(t, err)
-	up, err := os.ReadFile("../../../db/migrations/20261212000000_scrape_progress.up.sql")
+	// The first migration's down drops both tables, and all that came after.
+	down, err := os.ReadFile("../../../db/migrations/" + migrations[0] + ".down.sql")
 	require.NoError(t, err)
 	require.NoError(t, gdb.Exec(string(down)).Error)
-	require.NoError(t, gdb.Exec(string(up)).Error)
+	for _, m := range migrations {
+		up, err := os.ReadFile("../../../db/migrations/" + m + ".up.sql")
+		require.NoError(t, err)
+		require.NoError(t, gdb.Exec(string(up)).Error)
+	}
 	svc := NewScrapeProgressService(repo.NewScrapeProgressRepository(&db.DB{DB: gdb})).(*ScrapeProgressService)
 	return svc, gdb
 }
@@ -281,4 +288,240 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 	var left int64
 	require.NoError(t, gdb.Table("scrape_run_item").Count(&left).Error)
 	assert.Equal(t, int64(0), left)
+}
+
+func ids(page *ItemsPage) []string {
+	out := []string{}
+	for _, it := range page.Items {
+		out = append(out, it.ID)
+	}
+	return out
+}
+
+func TestPostgresSorts(t *testing.T) {
+	svc, _ := testService(t)
+	ctx := context.Background()
+	require.NoError(t, svc.Apply(ctx, bigRun()))
+
+	children := func(sort string) []string {
+		page, err := svc.Items(ctx, "scrape-seasonal-1", ItemsRequest{HasParent: true, Parent: "season:w", Sort: sort})
+		require.NoError(t, err, sort)
+		return ids(page)
+	}
+	// anime 1, 3, 4 finished in that order, 2 failed between 1 and 3, 5 is
+	// retrying, 6 running.
+	assert.Equal(t, []string{"anime:6", "anime:5", "anime:4", "anime:3", "anime:2", "anime:1"}, children("active"),
+		"running, retrying, then latest finished first")
+	assert.Equal(t, []string{"anime:4", "anime:3", "anime:2", "anime:1", "anime:6", "anime:5"}, children("finished"),
+		"latest finished first, then the rest in queue order (a retry joins the back)")
+	assert.Equal(t, []string{"anime:1", "anime:3", "anime:4", "anime:2", "anime:6", "anime:5"}, children("slowest"))
+	assert.Equal(t, []string{"anime:6", "anime:5", "anime:1", "anime:2", "anime:3", "anime:4"}, children("queue"))
+
+	// Every sort is accepted and pages without repeats.
+	for sort := range repo.Sorts {
+		seen := map[string]bool{}
+		cursor := ""
+		for {
+			page, err := svc.Items(ctx, "scrape-seasonal-1", ItemsRequest{Sort: sort, Limit: 5, Cursor: cursor})
+			require.NoError(t, err, sort)
+			assert.Equal(t, 18, page.Total, sort)
+			for _, it := range page.Items {
+				assert.False(t, seen[it.ID], "%s repeats %s", sort, it.ID)
+				seen[it.ID] = true
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			cursor = page.NextCursor
+		}
+		assert.Len(t, seen, 18, sort)
+	}
+}
+
+// checkCounters compares the counters the fold kept with a count from scratch.
+func checkCounters(t *testing.T, gdb *gorm.DB, run string) {
+	t.Helper()
+	var wrong []struct {
+		ID            string
+		Children      int
+		ProblemsBelow int
+		C             int
+		P             int
+	}
+	require.NoError(t, gdb.Raw(`
+		SELECT * FROM (
+			SELECT p.id, p.children, p.problems_below,
+				(SELECT count(*) FROM scrape_run_item c WHERE c.run_name = p.run_name AND c.parent_id = p.id) AS c,
+				(SELECT count(*) FROM scrape_run_item d WHERE d.run_name = p.run_name AND d.path LIKE p.path || '/%'
+					AND d.state IN ('failed', 'retrying')) AS p
+			FROM scrape_run_item p WHERE p.run_name = ?
+		) t WHERE children <> c OR problems_below <> p`, run).Scan(&wrong).Error)
+	assert.Empty(t, wrong)
+}
+
+func TestPostgresCountersFollowTheFold(t *testing.T) {
+	svc, gdb := testService(t)
+	ctx := context.Background()
+	events := bigRun()
+
+	// One event at a time, checking as it goes.
+	for i, ev := range events {
+		require.NoError(t, svc.Apply(ctx, []Event{ev}))
+		if i%10 == 0 {
+			checkCounters(t, gdb, "scrape-seasonal-1")
+		}
+	}
+	checkCounters(t, gdb, "scrape-seasonal-1")
+	var season repo.ScrapeRunItem
+	require.NoError(t, gdb.Where("run_name = ? AND id = ?", "scrape-seasonal-1", "season:w").First(&season).Error)
+	assert.Equal(t, 6, season.Children)
+	assert.Equal(t, 3, season.ProblemsBelow, "anime 2 failed, anime 5 retrying, a character of anime 4 failed")
+
+	// Redelivered, the counters do not move.
+	require.NoError(t, svc.Apply(ctx, events))
+	checkCounters(t, gdb, "scrape-seasonal-1")
+
+	// The retry succeeds: one problem fewer.
+	require.NoError(t, svc.Apply(ctx, []Event{
+		{Ev: EvItemStarted, Run: "scrape-seasonal-1", Seq: 1000, Ts: at(1000), ID: "anime:5", Worker: 1, Attempt: 2},
+		{Ev: EvItemFinished, Run: "scrape-seasonal-1", Seq: 1001, Ts: at(1001), ID: "anime:5", Attempt: 2, Outcome: "ok", Ms: 100},
+	}))
+	checkCounters(t, gdb, "scrape-seasonal-1")
+	require.NoError(t, gdb.Where("run_name = ? AND id = ?", "scrape-seasonal-1", "season:w").First(&season).Error)
+	assert.Equal(t, 2, season.ProblemsBelow)
+}
+
+func TestPostgresCountersOutOfOrder(t *testing.T) {
+	svc, gdb := testService(t)
+	ctx := context.Background()
+	events := bigRun()
+	// Batches folded in reverse, as replicas racing each other might.
+	for end := len(events); end > 0; end -= 7 {
+		require.NoError(t, svc.Apply(ctx, events[max(end-7, 0):end]))
+	}
+	checkCounters(t, gdb, "scrape-seasonal-1")
+	page, err := svc.Items(ctx, "scrape-seasonal-1", ItemsRequest{HasParent: true, Parent: "season:w", Sort: "active"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"anime:6", "anime:5", "anime:4", "anime:3", "anime:2", "anime:1"}, ids(page))
+
+	// What was queued below an item before the item was placed moved with it.
+	items, err := svc.Repository.GetItems(ctx, "scrape-seasonal-1", []string{"character:41"})
+	require.NoError(t, err)
+	assert.Equal(t, "season:w/anime:4/cast:4/character:41", items[0].Path)
+	assert.Equal(t, 3, items[0].Depth)
+
+	// Shuffled batches end where the in-order fold does.
+	rng := rand.New(rand.NewSource(7))
+	for round := 0; round < 5; round++ {
+		svc, gdb = testService(t)
+		var batches [][]Event
+		for i := 0; i < len(events); i += 5 {
+			batches = append(batches, events[i:min(i+5, len(events))])
+		}
+		rng.Shuffle(len(batches), func(i, j int) { batches[i], batches[j] = batches[j], batches[i] })
+		for _, b := range batches {
+			require.NoError(t, svc.Apply(ctx, b))
+		}
+		checkCounters(t, gdb, "scrape-seasonal-1")
+		var paths []string
+		require.NoError(t, gdb.Raw(`SELECT path || ' ' || depth FROM scrape_run_item WHERE run_name = ? ORDER BY id`, "scrape-seasonal-1").Scan(&paths).Error)
+		var want []string
+		inOrder, wantDB := testService(t)
+		require.NoError(t, inOrder.Apply(ctx, events))
+		require.NoError(t, wantDB.Raw(`SELECT path || ' ' || depth FROM scrape_run_item WHERE run_name = ? ORDER BY id`, "scrape-seasonal-1").Scan(&want).Error)
+		assert.Equal(t, want, paths, "round %d", round)
+	}
+}
+
+func TestPostgresItemsWithoutItemQueued(t *testing.T) {
+	svc, gdb := testService(t)
+	ctx := context.Background()
+	run := "scrape-manga-1"
+	ev := func(e Event) Event { e.Run = run; e.Ts = at(int(e.Seq)); return e }
+	require.NoError(t, svc.Apply(ctx, []Event{
+		ev(Event{Ev: EvRunStarted, Seq: 1, Workers: 2}),
+		ev(Event{Ev: EvItemQueued, Seq: 2, ID: "manga:1", Kind: "manga", Label: "One", MaxAttempts: 4}),
+		// The scraper dropped item.queued for these.
+		ev(Event{Ev: EvItemStarted, Seq: 3, ID: "manga:2", Worker: 1, Attempt: 1}),
+		ev(Event{Ev: EvItemFinished, Seq: 4, ID: "manga:2", Attempt: 1, Outcome: "ok", Ms: 1200, Label: "Two"}),
+		ev(Event{Ev: EvItemFailed, Seq: 5, ID: "manga:3", Attempt: 2, WillRetry: true, Error: "Timeout", ErrorClass: "timeout"}),
+		ev(Event{Ev: EvItemFailed, Seq: 6, ID: "character:9", Parent: sp("manga:1"), Attempt: 4, Error: "gone", ErrorClass: "other"}),
+		ev(Event{Ev: EvItemStarted, Seq: 7, ID: "manga:4", Worker: 2, Attempt: 1}),
+	}))
+	items, err := svc.Repository.GetItems(ctx, run, []string{"manga:2", "manga:3", "character:9", "manga:4"})
+	require.NoError(t, err)
+	byID := map[string]repo.ScrapeRunItem{}
+	for _, it := range items {
+		byID[it.ID] = it
+	}
+	require.Len(t, byID, 4)
+	assert.Equal(t, repo.StateOK, byID["manga:2"].State)
+	assert.Equal(t, "manga", byID["manga:2"].Kind)
+	assert.Equal(t, "Two", byID["manga:2"].Label)
+	assert.Equal(t, int64(1200), byID["manga:2"].DurationMs)
+	assert.Equal(t, repo.StateRetrying, byID["manga:3"].State)
+	assert.Equal(t, 2, byID["manga:3"].MaxAttempts, "at least the attempt it reached")
+	assert.Equal(t, repo.StateFailed, byID["character:9"].State)
+	assert.Equal(t, "manga:1/character:9", byID["character:9"].Path, "placed under the parent the event names")
+	assert.Equal(t, repo.StateRunning, byID["manga:4"].State)
+	checkCounters(t, gdb, run)
+
+	page, err := svc.Items(ctx, run, ItemsRequest{HasParent: true, Parent: "root", Sort: "active"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"manga:4", "manga:3", "manga:2", "manga:1"}, ids(page))
+	assert.Equal(t, 1, page.Items[3].Children)
+	assert.Equal(t, 1, page.Items[3].Below.Failed)
+
+	// The item.queued turns up late: it fills in, without undoing the state.
+	require.NoError(t, svc.Apply(ctx, []Event{ev(Event{Ev: EvItemQueued, Seq: 2, ID: "manga:2", Kind: "manga", Label: "Two", URL: "https://myanimelist.net/manga/2", MaxAttempts: 4})}))
+	items, err = svc.Repository.GetItems(ctx, run, []string{"manga:2"})
+	require.NoError(t, err)
+	assert.Equal(t, repo.StateOK, items[0].State)
+	assert.Equal(t, "https://myanimelist.net/manga/2", items[0].URL)
+}
+
+func TestPostgresQueuePositions(t *testing.T) {
+	svc, _ := testService(t)
+	ctx := context.Background()
+	run := "scrape-manga-2"
+	events := []Event{{Ev: EvRunStarted, Run: run, Seq: 1, Ts: at(0)}}
+	for i := 1; i <= 40; i++ {
+		events = append(events, Event{Ev: EvItemQueued, Run: run, Seq: int64(1 + i), Ts: at(i), ID: fmt.Sprintf("manga:%02d", i), Kind: "manga", Label: fmt.Sprintf("M%02d", 41-i)})
+	}
+	// manga:01..03 start; manga:04 fails and goes to the back.
+	for i := 1; i <= 3; i++ {
+		events = append(events, Event{Ev: EvItemStarted, Run: run, Seq: int64(100 + i), Ts: at(100 + i), ID: fmt.Sprintf("manga:%02d", i), Attempt: 1})
+	}
+	events = append(events,
+		Event{Ev: EvItemStarted, Run: run, Seq: 110, Ts: at(110), ID: "manga:04", Attempt: 1},
+		Event{Ev: EvItemFailed, Run: run, Seq: 111, Ts: at(111), ID: "manga:04", Attempt: 1, WillRetry: true})
+	require.NoError(t, svc.Apply(ctx, events))
+
+	want := map[string]int{"manga:40": 36, "manga:04": 37, "manga:05": 1, "manga:20": 16}
+	for _, sort := range []string{"queue", "az", "recent", "active"} {
+		for _, limit := range []int{3, 50} {
+			page, err := svc.Items(ctx, run, ItemsRequest{Sort: sort, Limit: limit, Cursor: "2"})
+			require.NoError(t, err)
+			all, err := svc.Items(ctx, run, ItemsRequest{Sort: sort, Limit: 200})
+			require.NoError(t, err)
+			for _, it := range append(page.Items, all.Items...) {
+				if it.State == repo.StateRunning {
+					assert.Nil(t, it.QueuePosition)
+					continue
+				}
+				require.NotNil(t, it.QueuePosition, it.ID)
+				if p, ok := want[it.ID]; ok {
+					assert.Equal(t, p, *it.QueuePosition, "%s sort=%s", it.ID, sort)
+				}
+			}
+		}
+	}
+	changes, err := svc.Changes(ctx, run, 0, 100)
+	require.NoError(t, err)
+	for _, it := range changes.Items {
+		if p, ok := want[it.ID]; ok {
+			require.NotNil(t, it.QueuePosition)
+			assert.Equal(t, p, *it.QueuePosition, it.ID)
+		}
+	}
 }

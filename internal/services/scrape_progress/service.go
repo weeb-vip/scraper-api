@@ -187,9 +187,11 @@ type ItemsRequest struct {
 	// for its children.
 	Parent    string
 	HasParent bool
-	Sort      string
-	Cursor    string
-	Limit     int
+	// Sort: problems (the default), queue, recent, az, active, finished or
+	// slowest -- see repo.Sorts.
+	Sort   string
+	Cursor string
+	Limit  int
 }
 
 // ItemsPage is a page of items.
@@ -213,7 +215,11 @@ var stateFilters = map[string][]string{
 
 var rawStates = map[string]bool{repo.StateQueued: true, repo.StateRunning: true, repo.StateRetrying: true, repo.StateOK: true, repo.StatePartial: true, repo.StateFailed: true}
 
-var sorts = map[string]bool{"": true, "problems": true, "queue": true, "recent": true, "az": true}
+// validSort: empty (the default), or one of the repository's sorts.
+func validSort(sort string) bool {
+	_, ok := repo.Sorts[sort]
+	return ok || sort == ""
+}
 
 func parseStates(state string) ([]string, error) {
 	if states, ok := stateFilters[state]; ok {
@@ -235,7 +241,7 @@ func (s *ScrapeProgressService) Items(ctx context.Context, name string, req Item
 	if err != nil {
 		return nil, err
 	}
-	if !sorts[req.Sort] {
+	if !validSort(req.Sort) {
 		return nil, fmt.Errorf("%w: sort %q", ErrInvalid, req.Sort)
 	}
 	if req.Kind != "" && !validKind(req.Kind) {
@@ -266,15 +272,15 @@ func (s *ScrapeProgressService) Items(ctx context.Context, name string, req Item
 		q.Parent = &parent
 	}
 
-	rows, err := s.Repository.ListItems(ctx, name, q)
+	found, err := s.Repository.ListItems(ctx, name, q)
 	if err != nil {
 		return nil, err
 	}
-	page := &ItemsPage{Items: make([]ItemView, 0, len(rows)), Filtered: q.Filter.Active()}
+	rows := found.Rows
+	page := &ItemsPage{Items: make([]ItemView, 0, len(rows)), Total: found.Total, Filtered: q.Filter.Active()}
 	ids := make([]string, 0, len(rows))
 	for _, row := range rows {
 		page.Items = append(page.Items, rowView(row, page.Filtered))
-		page.Total = row.Total
 		if row.Children > 0 {
 			ids = append(ids, row.ID)
 		}
@@ -338,13 +344,10 @@ func (s *ScrapeProgressService) Item(ctx context.Context, name, id string) (*Ite
 			}
 		}
 	}
-	parent := id
-	rows, err := s.Repository.ListItems(ctx, name, repo.ItemQuery{Parent: &parent, Sort: "queue", Limit: 500})
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		detail.ChildrenByKind[row.Kind]++
+	if item.Children > 0 {
+		if detail.ChildrenByKind, err = s.Repository.ChildKinds(ctx, name, id); err != nil {
+			return nil, err
+		}
 	}
 	return detail, nil
 }
