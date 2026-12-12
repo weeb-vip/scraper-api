@@ -12,6 +12,22 @@ type Config struct {
 	KafkaConfig   KafkaConfig
 	NatsConfig    NatsConfig
 	ProducerType  string `default:"kafka" env:"PRODUCER_TYPE"`
+	ScrapeConfig  ScrapeConfig
+}
+
+// ScrapeConfig turns on the /api/scrapes routes, which start scrapes as
+// Kubernetes Jobs. They carry no auth of their own: they are meant to be
+// reached only through the admin panel's oauth2-proxy, never the gateway.
+type ScrapeConfig struct {
+	Enabled bool `default:"false" env:"SCRAPE_TRIGGERS_ENABLED"`
+	// Namespace the CronJobs live in and Jobs are created in.
+	Namespace string `default:"weeb" env:"POD_NAMESPACE"`
+	// ScraperCronJob supplies the anime_scraper pod every MAL scrape runs in.
+	ScraperCronJob string `default:"anime-scraper" env:"SCRAPE_SCRAPER_CRONJOB"`
+	// RunnableCronJobs may be run as-is from the admin panel (comma-separated).
+	RunnableCronJobs string `default:"anime-scraper,anime-scraper-yearly,tvdb-sync" env:"SCRAPE_RUNNABLE_CRONJOBS"`
+	// ScraperCronJobs crawl MAL; only one MAL scrape runs at a time (comma-separated).
+	ScraperCronJobs string `default:"anime-scraper,anime-scraper-yearly" env:"SCRAPE_SCRAPER_CRONJOBS"`
 }
 
 type AppConfig struct {

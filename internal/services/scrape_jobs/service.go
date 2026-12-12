@@ -1,0 +1,596 @@
+package scrape_jobs
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+)
+
+const (
+	labelRun        = "weeb.vip/scrape-run"
+	labelKind       = "weeb.vip/scrape-kind"
+	labelBase       = "weeb.vip/scrape-base"
+	annoSummary     = "weeb.vip/scrape-summary"
+	annoTriggeredBy = "weeb.vip/triggered-by"
+	// The label the Job controller puts on a Job's pods.
+	labelJobName = "batch.kubernetes.io/job-name"
+
+	defaultTTL   = int32(48 * 60 * 60)
+	defaultLimit = 50
+	defaultTail  = 1000
+	maxTail      = 10000
+	// The scraper writes very long lines when it logs a whole page.
+	maxLogLine = 1 << 20
+)
+
+var (
+	// ErrNotFound means there is no run by that name.
+	ErrNotFound = errors.New("scrape run not found")
+	// ErrBusy means a MAL scrape is already running and Force was not set.
+	ErrBusy = errors.New("a scrape is already running")
+)
+
+// Status is a run's state, derived from its Job and pod.
+type Status string
+
+const (
+	StatusPending   Status = "pending"
+	StatusRunning   Status = "running"
+	StatusSucceeded Status = "succeeded"
+	StatusFailed    Status = "failed"
+)
+
+// Run is one execution of a scrape: a Job started from the admin panel, or
+// one the CronJobs started on schedule.
+type Run struct {
+	Name        string     `json:"name"`
+	Kind        string     `json:"kind"`
+	Summary     string     `json:"summary"`
+	CronJob     string     `json:"cronJob"`
+	Scheduled   bool       `json:"scheduled"`
+	TriggeredBy string     `json:"triggeredBy,omitempty"`
+	Status      Status     `json:"status"`
+	Reason      string     `json:"reason,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	Pod         string     `json:"pod,omitempty"`
+	Command     []string   `json:"command,omitempty"`
+}
+
+// EventType tells the log stream's reader what an Event carries.
+type EventType string
+
+const (
+	// EventLog is one line of the scraper's output.
+	EventLog EventType = "log"
+	// EventStatus reports progress before or between log lines, such as
+	// waiting for the pod to start.
+	EventStatus EventType = "status"
+	// EventEnd is the last event: the run's final state, as JSON.
+	EventEnd EventType = "end"
+)
+
+// Event is one message on a run's log stream.
+type Event struct {
+	Type EventType
+	Data string
+	// Run is set on EventEnd.
+	Run *Run
+}
+
+// LogOptions controls StreamLogs.
+type LogOptions struct {
+	// Follow keeps the stream open until the run ends.
+	Follow bool
+	// Tail is how many existing lines to send first (0 = default).
+	Tail int
+}
+
+// ScrapeJobServiceImpl starts scrapes as Kubernetes Jobs and reports on them.
+type ScrapeJobServiceImpl interface {
+	Trigger(ctx context.Context, req TriggerRequest, triggeredBy string) (*Run, error)
+	List(ctx context.Context, limit int) ([]Run, error)
+	Get(ctx context.Context, name string) (*Run, error)
+	Cancel(ctx context.Context, name string) error
+	StreamLogs(ctx context.Context, name string, opts LogOptions, emit func(Event) error) error
+}
+
+// ScrapeJobService is the Kubernetes-backed ScrapeJobServiceImpl.
+type ScrapeJobService struct {
+	client    kubernetes.Interface
+	namespace string
+	catalogue Catalogue
+	now       func() time.Time
+	// How often to re-check a pod that has not started, and how long to wait
+	// for the Job to be marked finished after its log stream closes.
+	pollPeriod    time.Duration
+	settleTimeout time.Duration
+}
+
+// NewScrapeJobService builds the service for one namespace.
+func NewScrapeJobService(client kubernetes.Interface, namespace string, catalogue Catalogue) ScrapeJobServiceImpl {
+	return &ScrapeJobService{
+		client:        client,
+		namespace:     namespace,
+		catalogue:     catalogue,
+		now:           time.Now,
+		pollPeriod:    2 * time.Second,
+		settleTimeout: 15 * time.Second,
+	}
+}
+
+// Trigger validates req, refuses to start a second MAL scrape unless forced,
+// and creates the Job.
+func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, triggeredBy string) (*Run, error) {
+	plan, err := s.catalogue.Plan(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if plan.Scraper && !req.Force {
+		active, err := s.activeScraper(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if active != "" {
+			return nil, fmt.Errorf("%w: %s", ErrBusy, active)
+		}
+	}
+
+	cron, err := s.client.BatchV1().CronJobs(s.namespace).Get(ctx, plan.BaseCronJob, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
+	}
+
+	job, err := s.buildJob(cron, plan, triggeredBy)
+	if err != nil {
+		return nil, err
+	}
+
+	created, err := s.client.BatchV1().Jobs(s.namespace).Create(ctx, job, metav1.CreateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("creating Job: %w", err)
+	}
+
+	run := s.toRun(*created, nil)
+	return &run, nil
+}
+
+// buildJob copies the CronJob's job template, the way `kubectl create job
+// --from=cronjob/...` does, then swaps in the plan's command.
+func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, triggeredBy string) (*batchv1.Job, error) {
+	spec := *cron.Spec.JobTemplate.Spec.DeepCopy()
+	if len(spec.Template.Spec.Containers) == 0 {
+		return nil, fmt.Errorf("CronJob %s has no containers", cron.Name)
+	}
+
+	if plan.Command != nil {
+		spec.Template.Spec.Containers[0].Command = plan.Command
+		spec.Template.Spec.Containers[0].Args = plan.Args
+	}
+
+	// A failed manual run is reported, not retried: a re-run of a scrape that
+	// takes hours is a decision, and the admin panel can make it.
+	zero := int32(0)
+	spec.BackoffLimit = &zero
+	spec.Template.Spec.RestartPolicy = corev1.RestartPolicyNever
+	if spec.TTLSecondsAfterFinished == nil {
+		ttl := defaultTTL
+		spec.TTLSecondsAfterFinished = &ttl
+	}
+
+	labels := map[string]string{
+		labelRun:  "true",
+		labelKind: string(plan.Kind),
+		labelBase: cron.Name,
+	}
+	if spec.Template.Labels == nil {
+		spec.Template.Labels = map[string]string{}
+	}
+	for k, v := range labels {
+		spec.Template.Labels[k] = v
+	}
+
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      s.jobName(plan.Kind),
+			Namespace: s.namespace,
+			Labels:    labels,
+			Annotations: map[string]string{
+				annoSummary:     plan.Summary,
+				annoTriggeredBy: triggeredBy,
+				// What kubectl sets on a Job made from a CronJob.
+				"cronjob.kubernetes.io/instantiate": "manual",
+			},
+		},
+		Spec: spec,
+	}, nil
+}
+
+func (s *ScrapeJobService) jobName(kind Kind) string {
+	suffix := make([]byte, 2)
+	_, _ = rand.Read(suffix)
+	return fmt.Sprintf("scrape-%s-%s-%s", kind, s.now().UTC().Format("20060102-150405"), hex.EncodeToString(suffix))
+}
+
+// activeScraper returns the name of a running MAL scrape, or "".
+func (s *ScrapeJobService) activeScraper(ctx context.Context) (string, error) {
+	jobs, err := s.client.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", fmt.Errorf("listing Jobs: %w", err)
+	}
+	for _, job := range jobs.Items {
+		if !s.isScraperJob(job) {
+			continue
+		}
+		if finished, _ := jobFinished(job); !finished {
+			return job.Name, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *ScrapeJobService) isScraperJob(job batchv1.Job) bool {
+	if job.Labels[labelRun] == "true" {
+		kind := Kind(job.Labels[labelKind])
+		if kind != KindCronJob {
+			return true
+		}
+		return s.catalogue.isScraperCronJob(job.Labels[labelBase])
+	}
+	return s.catalogue.isScraperCronJob(owningCronJob(job))
+}
+
+// List returns the most recent runs, manual and scheduled, newest first.
+func (s *ScrapeJobService) List(ctx context.Context, limit int) ([]Run, error) {
+	if limit <= 0 || limit > 200 {
+		limit = defaultLimit
+	}
+	jobs, err := s.client.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing Jobs: %w", err)
+	}
+	pods, err := s.client.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: labelJobName})
+	if err != nil {
+		return nil, fmt.Errorf("listing pods: %w", err)
+	}
+	podsByJob := map[string][]corev1.Pod{}
+	for _, p := range pods.Items {
+		podsByJob[p.Labels[labelJobName]] = append(podsByJob[p.Labels[labelJobName]], p)
+	}
+
+	var runs []Run
+	for _, job := range jobs.Items {
+		if !s.isTracked(job) {
+			continue
+		}
+		runs = append(runs, s.toRun(job, newestPod(podsByJob[job.Name])))
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].CreatedAt.After(runs[j].CreatedAt) })
+	if len(runs) > limit {
+		runs = runs[:limit]
+	}
+	return runs, nil
+}
+
+// isTracked is true for Jobs this service started and for those the known
+// CronJobs started on schedule.
+func (s *ScrapeJobService) isTracked(job batchv1.Job) bool {
+	if job.Labels[labelRun] == "true" {
+		return true
+	}
+	owner := owningCronJob(job)
+	if owner == "" {
+		return false
+	}
+	if owner == s.catalogue.ScraperCronJob {
+		return true
+	}
+	for _, name := range s.catalogue.RunnableCronJobs {
+		if name == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// Get returns one run.
+func (s *ScrapeJobService) Get(ctx context.Context, name string) (*Run, error) {
+	job, err := s.trackedJob(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	pod, err := s.latestPod(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	run := s.toRun(*job, pod)
+	return &run, nil
+}
+
+// Cancel deletes the run's Job and its pod. The run leaves the list with it.
+func (s *ScrapeJobService) Cancel(ctx context.Context, name string) error {
+	if _, err := s.trackedJob(ctx, name); err != nil {
+		return err
+	}
+	policy := metav1.DeletePropagationBackground
+	err := s.client.BatchV1().Jobs(s.namespace).Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy})
+	if apierrors.IsNotFound(err) {
+		return ErrNotFound
+	}
+	return err
+}
+
+func (s *ScrapeJobService) trackedJob(ctx context.Context, name string) (*batchv1.Job, error) {
+	job, err := s.client.BatchV1().Jobs(s.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading Job %s: %w", name, err)
+	}
+	// Only scrape Jobs: this must not become a way to read any pod's logs.
+	if !s.isTracked(*job) {
+		return nil, ErrNotFound
+	}
+	return job, nil
+}
+
+// StreamLogs sends the run's output to emit: first the last opts.Tail lines,
+// then, with opts.Follow, new lines as the scraper writes them, and finally
+// an EventEnd carrying the run's state. It returns when the run's pod stops,
+// ctx is cancelled, or emit fails.
+func (s *ScrapeJobService) StreamLogs(ctx context.Context, name string, opts LogOptions, emit func(Event) error) error {
+	job, err := s.trackedJob(ctx, name)
+	if err != nil {
+		return err
+	}
+	container := ""
+	if cs := job.Spec.Template.Spec.Containers; len(cs) > 0 {
+		container = cs[0].Name
+	}
+
+	pod, err := s.waitForPod(ctx, name, opts.Follow, emit)
+	if err != nil {
+		return err
+	}
+
+	if pod != nil {
+		tail := int64(defaultTail)
+		if opts.Tail > 0 {
+			tail = int64(min(opts.Tail, maxTail))
+		}
+		follow := opts.Follow && pod.Status.Phase == corev1.PodRunning
+		stream, err := s.client.CoreV1().Pods(s.namespace).GetLogs(pod.Name, &corev1.PodLogOptions{
+			Container: container,
+			Follow:    follow,
+			TailLines: &tail,
+		}).Stream(ctx)
+		if err != nil {
+			if err := emit(Event{Type: EventStatus, Data: "logs unavailable: " + err.Error()}); err != nil {
+				return err
+			}
+		} else {
+			err := copyLines(stream, emit)
+			_ = stream.Close()
+			if err != nil && ctx.Err() == nil {
+				return err
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		return nil
+	}
+	run, err := s.settledRun(ctx, name, opts.Follow)
+	if err != nil {
+		return err
+	}
+	return emit(Event{Type: EventEnd, Run: run})
+}
+
+// settledRun returns the run's state. When following, the log stream closes as
+// the container exits, a moment before the Job controller marks the Job
+// finished, so it waits briefly for that rather than report "running".
+func (s *ScrapeJobService) settledRun(ctx context.Context, name string, follow bool) (*Run, error) {
+	deadline := s.now().Add(s.settleTimeout)
+	for {
+		run, err := s.Get(ctx, name)
+		if err != nil || !follow || run.Status == StatusSucceeded || run.Status == StatusFailed || !s.now().Before(deadline) {
+			return run, err
+		}
+		select {
+		case <-ctx.Done():
+			return run, nil
+		case <-time.After(s.pollPeriod):
+		}
+	}
+}
+
+// waitForPod returns the run's pod once it has started (or finished). Without
+// follow it returns whatever exists now, possibly nil.
+func (s *ScrapeJobService) waitForPod(ctx context.Context, name string, follow bool, emit func(Event) error) (*corev1.Pod, error) {
+	lastStatus := ""
+	for {
+		pod, err := s.latestPod(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if pod != nil && (pod.Status.Phase != corev1.PodPending) {
+			return pod, nil
+		}
+		if !follow {
+			return pod, nil
+		}
+
+		job, err := s.trackedJob(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if finished, _ := jobFinished(*job); finished {
+			return pod, nil
+		}
+
+		status := "waiting for the pod to be scheduled"
+		if pod != nil {
+			status = "waiting for the pod to start"
+			if reason := waitingReason(*pod); reason != "" {
+				status += ": " + reason
+			}
+		}
+		if status != lastStatus {
+			if err := emit(Event{Type: EventStatus, Data: status}); err != nil {
+				return nil, err
+			}
+			lastStatus = status
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case <-time.After(s.pollPeriod):
+		}
+	}
+}
+
+func (s *ScrapeJobService) latestPod(ctx context.Context, jobName string) (*corev1.Pod, error) {
+	pods, err := s.client.CoreV1().Pods(s.namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labelJobName + "=" + jobName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing pods for %s: %w", jobName, err)
+	}
+	return newestPod(pods.Items), nil
+}
+
+func copyLines(r io.Reader, emit func(Event) error) error {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), maxLogLine)
+	for scanner.Scan() {
+		if err := emit(Event{Type: EventLog, Data: scanner.Text()}); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func (s *ScrapeJobService) toRun(job batchv1.Job, pod *corev1.Pod) Run {
+	run := Run{
+		Name:        job.Name,
+		Kind:        job.Labels[labelKind],
+		Summary:     job.Annotations[annoSummary],
+		CronJob:     job.Labels[labelBase],
+		TriggeredBy: job.Annotations[annoTriggeredBy],
+		CreatedAt:   job.CreationTimestamp.Time,
+		Status:      StatusPending,
+	}
+	if run.CronJob == "" {
+		run.CronJob = owningCronJob(job)
+		run.Scheduled = true
+		run.Kind = string(KindCronJob)
+		run.Summary = "Scheduled run of " + run.CronJob
+	}
+	if cs := job.Spec.Template.Spec.Containers; len(cs) > 0 {
+		run.Command = append(append([]string{}, cs[0].Command...), cs[0].Args...)
+	}
+
+	finished, failed := jobFinished(job)
+	switch {
+	case finished && failed:
+		run.Status = StatusFailed
+		run.Reason = failureReason(job)
+	case finished:
+		run.Status = StatusSucceeded
+	case job.Status.Active > 0 && pod != nil && pod.Status.Phase == corev1.PodRunning:
+		run.Status = StatusRunning
+	}
+	if run.Status == StatusPending && pod != nil {
+		run.Reason = waitingReason(*pod)
+	}
+	if job.Status.CompletionTime != nil {
+		t := job.Status.CompletionTime.Time
+		run.FinishedAt = &t
+	} else if finished {
+		for _, c := range job.Status.Conditions {
+			if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+				t := c.LastTransitionTime.Time
+				run.FinishedAt = &t
+			}
+		}
+	}
+	if pod != nil {
+		run.Pod = pod.Name
+	}
+	return run
+}
+
+func jobFinished(job batchv1.Job) (finished bool, failed bool) {
+	for _, c := range job.Status.Conditions {
+		if c.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch c.Type {
+		case batchv1.JobComplete:
+			return true, false
+		case batchv1.JobFailed:
+			return true, true
+		}
+	}
+	return false, false
+}
+
+func failureReason(job batchv1.Job) string {
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return strings.TrimSpace(c.Reason + ": " + c.Message)
+		}
+	}
+	return ""
+}
+
+// waitingReason explains a pod that has not started, e.g. ImagePullBackOff.
+func waitingReason(pod corev1.Pod) string {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" && cs.State.Waiting.Reason != "ContainerCreating" {
+			return cs.State.Waiting.Reason
+		}
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason != "" {
+			return c.Reason
+		}
+	}
+	return ""
+}
+
+func owningCronJob(job batchv1.Job) string {
+	for _, ref := range job.OwnerReferences {
+		if ref.Kind == "CronJob" {
+			return ref.Name
+		}
+	}
+	return ""
+}
+
+func newestPod(pods []corev1.Pod) *corev1.Pod {
+	var newest *corev1.Pod
+	for i := range pods {
+		if newest == nil || pods[i].CreationTimestamp.After(newest.CreationTimestamp.Time) {
+			newest = &pods[i]
+		}
+	}
+	return newest
+}
