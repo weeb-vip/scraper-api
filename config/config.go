@@ -11,6 +11,24 @@ type Config struct {
 	TheTVDBConfig TheTVDBConfig `env:"THETVDB"`
 	NatsConfig    NatsConfig
 	ScrapeConfig  ScrapeConfig
+	// ScrapeProgressConfig is the scraper's per-item progress events, read
+	// from JetStream and kept in Postgres for the admin panel's run page.
+	ScrapeProgressConfig ScrapeProgressConfig
+}
+
+// ScrapeProgressConfig: anime_scraper publishes an event per item it queues,
+// starts, finishes or fails to scrape.runs.<run>.items; scraper-api folds them
+// into scrape_run and scrape_run_item. Off by default, like the triggers.
+type ScrapeProgressConfig struct {
+	Enabled bool `default:"false" env:"SCRAPE_PROGRESS_ENABLED"`
+	// Stream is created here, if missing, over Subject. ep names streams after
+	// their subject; this one covers a wildcard, so it gets a plain name.
+	Stream  string `default:"scrape-runs" env:"NATSSCRAPESTREAM"`
+	Subject string `default:"scrape.runs.>" env:"NATSSCRAPESUBJECT"`
+	// Consumer is the durable consumer every replica shares.
+	Consumer string `default:"scraper-api-scrape-progress" env:"NATSSCRAPECONSUMER"`
+	// RetentionDays keeps a run's items this long after it was last updated.
+	RetentionDays int `default:"30" env:"SCRAPE_PROGRESS_RETENTION_DAYS"`
 }
 
 // ScrapeConfig turns on the /api/scrapes routes, which start scrapes as

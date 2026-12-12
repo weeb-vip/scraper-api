@@ -1,5 +1,6 @@
 // Package scrapes serves the admin panel's scrape controls: start a scrape,
-// list runs, cancel one, and stream its logs.
+// list runs, cancel one, stream its logs, and -- when progress events are on --
+// follow its items, chart it and retry what failed.
 //
 // These routes have no auth of their own. They are mounted only when
 // SCRAPE_TRIGGERS_ENABLED is set and are reached through the admin panel's
@@ -7,10 +8,12 @@
 package scrapes
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,33 +22,63 @@ import (
 	"github.com/go-chi/chi"
 	"github.com/weeb-vip/scraper-api/internal/logger"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_jobs"
+	"github.com/weeb-vip/scraper-api/internal/services/scrape_progress"
 	"go.uber.org/zap"
 )
 
 const (
 	maxBody           = 64 << 10
 	heartbeatInterval = 15 * time.Second
+	// progressInterval is how often a live log stream checks for item changes.
+	progressInterval = 2 * time.Second
+	// progressBatch caps the items one progress event carries.
+	progressBatch = 300
+	// archiveWindow is how far back the run list reaches for runs whose Jobs
+	// are gone.
+	archiveWindow = 14 * 24 * time.Hour
 )
 
-// Router returns the routes, to be mounted at /api/scrapes.
-func Router(svc scrape_jobs.ScrapeJobServiceImpl) http.Handler {
-	h := &handler{svc: svc, heartbeat: heartbeatInterval}
+// Router returns the routes, to be mounted at /api/scrapes. progress may be
+// nil: the run list, logs and triggers work as before, and the progress
+// routes answer 404.
+func Router(svc scrape_jobs.ScrapeJobServiceImpl, progress scrape_progress.ScrapeProgressServiceImpl) http.Handler {
+	h := &handler{svc: svc, progress: progress, heartbeat: heartbeatInterval, progressEvery: progressInterval}
 	r := chi.NewRouter()
 	r.Get("/", h.list)
 	r.Post("/", h.trigger)
 	r.Get("/{name}", h.get)
 	r.Delete("/{name}", h.cancel)
 	r.Get("/{name}/logs", h.logs)
+	r.Get("/{name}/summary", h.summary)
+	r.Get("/{name}/items", h.items)
+	r.Get("/{name}/items/{id}", h.item)
+	r.Post("/{name}/retry", h.retry)
 	return r
 }
 
 type handler struct {
-	svc       scrape_jobs.ScrapeJobServiceImpl
-	heartbeat time.Duration
+	svc           scrape_jobs.ScrapeJobServiceImpl
+	progress      scrape_progress.ScrapeProgressServiceImpl
+	heartbeat     time.Duration
+	progressEvery time.Duration
+}
+
+// decorate adds item counts to runs and records them. Progress is extra:
+// a failure is logged, never the request's failure.
+func (h *handler) decorate(r *http.Request, runs []scrape_jobs.Run) {
+	if h.progress == nil || len(runs) == 0 {
+		return
+	}
+	if err := h.progress.Decorate(r.Context(), runs); err != nil {
+		logger.FromCtx(r.Context()).Warn("scrape progress unavailable", zap.Error(err))
+	}
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
 	runs, err := h.svc.List(r.Context(), limit)
 	if err != nil {
 		writeError(w, r, err)
@@ -54,7 +87,43 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 	if runs == nil {
 		runs = []scrape_jobs.Run{}
 	}
+	h.decorate(r, runs)
+	// Runs whose Jobs are gone (48h after finishing) stay listed from what
+	// was recorded about them.
+	if h.progress != nil && len(runs) < limit {
+		names := make([]string, len(runs))
+		for i, run := range runs {
+			names[i] = run.Name
+		}
+		archived, err := h.progress.Archived(r.Context(), names, time.Now().Add(-archiveWindow), limit-len(runs))
+		if err != nil {
+			logger.FromCtx(r.Context()).Warn("archived scrape runs unavailable", zap.Error(err))
+		}
+		runs = append(runs, archived...)
+		sort.SliceStable(runs, func(i, j int) bool { return runs[i].CreatedAt.After(runs[j].CreatedAt) })
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// run finds a run, live or archived.
+func (h *handler) run(r *http.Request, name string) (*scrape_jobs.Run, error) {
+	run, err := h.svc.Get(r.Context(), name)
+	if errors.Is(err, scrape_jobs.ErrNotFound) && h.progress != nil {
+		archived, aerr := h.progress.ArchivedRun(r.Context(), name)
+		if aerr == nil {
+			return archived, nil
+		}
+		if !errors.Is(aerr, scrape_progress.ErrNotFound) {
+			return nil, aerr
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	runs := []scrape_jobs.Run{*run}
+	h.decorate(r, runs)
+	return &runs[0], nil
 }
 
 func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
@@ -70,13 +139,14 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
+	h.decorate(r, []scrape_jobs.Run{*run})
 	logger.FromCtx(r.Context()).Info("scrape triggered",
 		zap.String("run", run.Name), zap.String("summary", run.Summary), zap.String("by", run.TriggeredBy))
 	writeJSON(w, http.StatusCreated, run)
 }
 
 func (h *handler) get(w http.ResponseWriter, r *http.Request) {
-	run, err := h.svc.Get(r.Context(), chi.URLParam(r, "name"))
+	run, err := h.run(r, chi.URLParam(r, "name"))
 	if err != nil {
 		writeError(w, r, err)
 		return
@@ -89,6 +159,11 @@ func (h *handler) cancel(w http.ResponseWriter, r *http.Request) {
 	if err := h.svc.Cancel(r.Context(), name); err != nil {
 		writeError(w, r, err)
 		return
+	}
+	if h.progress != nil {
+		if err := h.progress.MarkCancelled(r.Context(), name); err != nil {
+			logger.FromCtx(r.Context()).Warn("could not record the cancel", zap.String("run", name), zap.Error(err))
+		}
 	}
 	logger.FromCtx(r.Context()).Info("scrape cancelled", zap.String("run", name), zap.String("by", triggeredBy(r)))
 	w.WriteHeader(http.StatusNoContent)
@@ -148,8 +223,37 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Item changes ride on the same stream as "progress" events, checked
+	// every couple of seconds. Every replica reads the same table, so this
+	// works whichever replica consumed the events.
+	var progress *progressFeed
+	if h.progress != nil {
+		since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
+		progress = &progressFeed{svc: h.progress, name: name, since: since, sse: sse}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(h.progressEvery)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					progress.send(r.Context())
+				}
+			}
+		}()
+	}
+
 	err := h.svc.StreamLogs(r.Context(), name, opts, func(ev scrape_jobs.Event) error {
 		data := ev.Data
+		if ev.Type == scrape_jobs.EventEnd && progress != nil {
+			// The last items before the end, so the page settles on them.
+			progress.send(r.Context())
+		}
 		if ev.Type == scrape_jobs.EventEnd {
 			b, err := json.Marshal(ev.Run)
 			if err != nil {
@@ -162,6 +266,41 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 	if err != nil && r.Context().Err() == nil {
 		logger.FromCtx(r.Context()).Warn("scrape log stream failed", zap.String("run", name), zap.Error(err))
 		_ = sse.event("error", err.Error())
+	}
+}
+
+// progressFeed sends what changed since the last progress event.
+type progressFeed struct {
+	mu    sync.Mutex
+	svc   scrape_progress.ScrapeProgressServiceImpl
+	name  string
+	since int64
+	sse   *sseWriter
+}
+
+func (p *progressFeed) send(ctx context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changes, err := p.svc.Changes(ctx, p.name, p.since, progressBatch)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.FromCtx(ctx).Warn("scrape progress check failed", zap.String("run", p.name), zap.Error(err))
+		}
+		return
+	}
+	if changes.LastSeq <= p.since {
+		return
+	}
+	b, err := json.Marshal(changes)
+	if err != nil {
+		return
+	}
+	if p.sse.event("progress", string(b)) == nil {
+		p.since = changes.LastSeq
+		if changes.More && len(changes.Items) > 0 {
+			// Not everything fitted: next time, carry on from the last sent.
+			p.since = changes.Items[len(changes.Items)-1].LastSeq
+		}
 	}
 }
 
@@ -214,8 +353,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, scrape_jobs.ErrBusy):
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-	case errors.Is(err, scrape_jobs.ErrNotFound):
+	case errors.Is(err, scrape_jobs.ErrNotFound), errors.Is(err, scrape_progress.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	case errors.Is(err, scrape_progress.ErrInvalid):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	default:
 		logger.FromCtx(r.Context()).Error("scrape request failed", zap.Error(err))
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})

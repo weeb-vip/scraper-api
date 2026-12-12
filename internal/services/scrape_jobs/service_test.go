@@ -287,3 +287,25 @@ func TestStreamLogsRefusesOtherJobs(t *testing.T) {
 	err := svc.StreamLogs(context.Background(), "migration", LogOptions{}, func(Event) error { return nil })
 	assert.ErrorIs(t, err, ErrNotFound)
 }
+
+func TestTriggerTellsTheScraperItsRunName(t *testing.T) {
+	cron := cronJob("anime-scraper", "node /usr/src/app/main.js scrape new")
+	// The CronJob names its own Job through the downward API; a Job made
+	// from it must name itself instead.
+	cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env = append(cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: envRun, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels['batch.kubernetes.io/job-name']"}}})
+	svc, client := newService(cron)
+	ctx := context.Background()
+
+	run, err := svc.Trigger(ctx, TriggerRequest{Kind: KindSeasonal, Season: "WINTER", Year: 2027}, "me")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	var found []corev1.EnvVar
+	for _, e := range job.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == envRun {
+			found = append(found, e)
+		}
+	}
+	assert.Equal(t, []corev1.EnvVar{{Name: envRun, Value: run.Name}}, found)
+}

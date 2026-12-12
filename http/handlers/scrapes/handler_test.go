@@ -71,7 +71,7 @@ func do(t *testing.T, h http.Handler, method, path, body string, headers ...stri
 
 func TestTriggerPassesTheSignedInUser(t *testing.T) {
 	svc := &stubService{}
-	rec := do(t, Router(svc), "POST", "/", `{"kind":"manga","scope":"all"}`, "X-Forwarded-Email", "me@weeb.vip")
+	rec := do(t, Router(svc, nil), "POST", "/", `{"kind":"manga","scope":"all"}`, "X-Forwarded-Email", "me@weeb.vip")
 	assert.Equal(t, http.StatusCreated, rec.Code)
 	assert.Equal(t, "me@weeb.vip", svc.by)
 	assert.Equal(t, scrape_jobs.KindManga, svc.triggered.Kind)
@@ -91,33 +91,33 @@ func TestTriggerErrorsMapToStatusCodes(t *testing.T) {
 		{io.ErrUnexpectedEOF, http.StatusInternalServerError},
 	}
 	for _, tt := range tests {
-		rec := do(t, Router(&stubService{triggerErr: tt.err}), "POST", "/", `{"kind":"manga"}`)
+		rec := do(t, Router(&stubService{triggerErr: tt.err}, nil), "POST", "/", `{"kind":"manga"}`)
 		assert.Equal(t, tt.code, rec.Code, tt.err.Error())
 	}
-	rec := do(t, Router(&stubService{triggerErr: io.ErrUnexpectedEOF}), "POST", "/", `{"kind":"manga"}`)
+	rec := do(t, Router(&stubService{triggerErr: io.ErrUnexpectedEOF}, nil), "POST", "/", `{"kind":"manga"}`)
 	assert.NotContains(t, rec.Body.String(), "unexpected EOF", "internal errors are not echoed")
 }
 
 func TestTriggerRejectsUnknownFields(t *testing.T) {
-	rec := do(t, Router(&stubService{}), "POST", "/", `{"kind":"manga","image":"evil:latest"}`)
+	rec := do(t, Router(&stubService{}, nil), "POST", "/", `{"kind":"manga","image":"evil:latest"}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
 func TestListReturnsAnEmptyArray(t *testing.T) {
-	rec := do(t, Router(&stubService{}), "GET", "/", "")
+	rec := do(t, Router(&stubService{}, nil), "GET", "/", "")
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.JSONEq(t, `{"runs":[]}`, rec.Body.String())
 }
 
 func TestCancel(t *testing.T) {
 	svc := &stubService{}
-	rec := do(t, Router(svc), "DELETE", "/scrape-manga-1", "")
+	rec := do(t, Router(svc, nil), "DELETE", "/scrape-manga-1", "")
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 	assert.Equal(t, "scrape-manga-1", svc.cancelled)
 }
 
 func TestLogsUnknownRunIs404(t *testing.T) {
-	rec := do(t, Router(&stubService{getErr: scrape_jobs.ErrNotFound}), "GET", "/nope/logs", "")
+	rec := do(t, Router(&stubService{getErr: scrape_jobs.ErrNotFound}, nil), "GET", "/nope/logs", "")
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 	assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
 }
@@ -128,7 +128,7 @@ func TestLogsStreamsServerSentEvents(t *testing.T) {
 		{Type: scrape_jobs.EventLog, Data: `{"level":"info","message":"scraping https://myanimelist.net/anime/1"}`},
 		{Type: scrape_jobs.EventEnd, Run: &scrape_jobs.Run{Name: "r", Status: scrape_jobs.StatusSucceeded}},
 	}}
-	srv := httptest.NewServer(Router(svc))
+	srv := httptest.NewServer(Router(svc, nil))
 	defer srv.Close()
 
 	resp, err := http.Get(srv.URL + "/r/logs?follow=1")
