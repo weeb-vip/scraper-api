@@ -9,9 +9,7 @@ type Config struct {
 	DBConfig      DBConfig
 	DataDogConfig DataDogConfig
 	TheTVDBConfig TheTVDBConfig `env:"THETVDB"`
-	KafkaConfig   KafkaConfig
 	NatsConfig    NatsConfig
-	ProducerType  string `default:"kafka" env:"PRODUCER_TYPE"`
 }
 
 type AppConfig struct {
@@ -39,19 +37,7 @@ type TheTVDBConfig struct {
 	APIPIN string `default:"" env:"API_PIN"`
 }
 
-type KafkaConfig struct {
-	ConsumerGroupName string `default:"image-sync-group" env:"KAFKA_CONSUMER_GROUP_NAME"`
-	BootstrapServers  string `default:"localhost:9092" env:"KAFKA_BOOTSTRAP_SERVERS"`
-	Offset            string `default:"earliest" env:"KAFKA_OFFSET"`
-	ProducerTopic     string `default:"image-sync" env:"KAFKA_PRODUCER_TOPIC"`
-}
-
-// NatsConfig is the producer half of KafkaConfig, for PRODUCER_TYPE=nats.
-//
-// Which transport is used is decided at startup rather than by a command name:
-// this producer is constructed inside the GraphQL handler and inside the sync
-// job, so there is no single process to name the way the standalone consumers
-// have.
+// NatsConfig is where scraper-api publishes its events.
 type NatsConfig struct {
 	URL string `default:"nats://localhost:4222" env:"NATSURL"`
 

@@ -7,12 +7,6 @@ WORKDIR /app
 # Copy go mod and sum files
 COPY go.mod go.sum ./
 
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    pkg-config \
-    librdkafka-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 # Copy the source from the current directory to the Working Directory inside the container
 COPY . .
 
@@ -20,7 +14,7 @@ COPY . .
 RUN go mod tidy
 
 # Build the Go app
-RUN CGO_ENABLED=1 GOOS=linux go build -ldflags '-linkmode external -extldflags "-static"' -a -installsuffix cgo -o main ./cmd/main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -o main ./cmd/main.go
 
 # Path: Dockerfile
 # golang dockerfile

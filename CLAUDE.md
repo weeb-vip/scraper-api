@@ -18,7 +18,7 @@ This is a Go-based GraphQL API service called "scraper-api" that provides anime 
   - Link management (`internal/services/link_service/`)
   - Episode and anime services
 - **Metrics**: Custom metrics library in `metrics_lib/` with DataDog and Prometheus support
-- **Message Queue**: Apache Pulsar integration for async processing
+- **Message Queue**: publishes events to NATS JetStream (`internal/eventbus/`)
 
 ### Key Directories
 - `cmd/main.go`: Application entry point
@@ -112,7 +112,6 @@ Migrations are managed through `golang-migrate/migrate/v4` and stored in `db/mig
 
 ## Local Development Notes
 
-- The application uses CGO for some dependencies (librdkafka)
 - Metrics are collected via custom middleware and sent to DataDog
 - GraphQL Federation is enabled for service composition
 - The service exposes health check endpoints through the HTTP layer
