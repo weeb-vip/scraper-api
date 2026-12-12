@@ -63,6 +63,11 @@ type ScrapeRunItem struct {
 	Warnings    string `gorm:"type:jsonb"`
 	Attempts    string `gorm:"type:jsonb"`
 	LastSeq     int64
+	// Children is how many items this one queued directly, and
+	// ProblemsBelow how many below it are failed or retrying. The fold keeps
+	// them (see Fold); saving an item never overwrites them.
+	Children      int
+	ProblemsBelow int
 }
 
 func (ScrapeRunItem) TableName() string { return "scrape_run_item" }
@@ -73,12 +78,14 @@ type ItemRow struct {
 	ScrapeRunItem
 	// QueuePosition is 1-based, for queued and retrying items only.
 	QueuePosition *int
-	// Children is how many items this one queued directly.
-	Children int
 	// Matches: the item itself passes the list's filter. False for an item
 	// listed only because something below it does.
 	Matches bool
-	// Total is the number of rows the query matched, before paging.
+}
+
+// ItemPage is a page of items and how many the query matched in all.
+type ItemPage struct {
+	Rows  []ItemRow
 	Total int
 }
 
@@ -102,7 +109,7 @@ type ItemQuery struct {
 	// children of that item ("" for the run's top level), and with a filter,
 	// those that match or have something matching below them.
 	Parent *string
-	// Sort: problems (default), queue, recent, az.
+	// Sort: problems (default), queue, recent, az, active, finished, slowest.
 	Sort   string
 	Offset int
 	Limit  int

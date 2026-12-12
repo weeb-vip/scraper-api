@@ -77,6 +77,7 @@ func viewOf(item repo.ScrapeRunItem) ItemView {
 		Error:       item.Error,
 		ErrorClass:  item.ErrorClass,
 		Retryable:   item.State == repo.StateFailed && retryKinds[item.Kind],
+		Children:    item.Children,
 		LastSeq:     item.LastSeq,
 	}
 	if item.Warnings != "" {
@@ -88,7 +89,6 @@ func viewOf(item repo.ScrapeRunItem) ItemView {
 func rowView(row repo.ItemRow, filtered bool) ItemView {
 	v := viewOf(row.ScrapeRunItem)
 	v.QueuePosition = row.QueuePosition
-	v.Children = row.Children
 	if filtered {
 		m := row.Matches
 		v.Matches = &m
