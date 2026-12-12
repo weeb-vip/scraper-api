@@ -48,10 +48,7 @@ func Sync(opts Options) error {
 
 	// Safe to defer here, unlike the handler builder: this is a job that runs to
 	// completion, so close fires at the end of the run rather than immediately.
-	publish, closePublisher, err := eventbus.New(cfg)
-	if err != nil {
-		return err
-	}
+	publish, closePublisher := eventbus.New(cfg)
 	defer closePublisher()
 
 	linkService := link_service.NewLinkService(theTVDBLinkRepository, animeRepository, publish)

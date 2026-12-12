@@ -35,14 +35,13 @@ func BuildRootHandler(conf config.Config) http.Handler {
 	// previous code deferred driver.Close() here, which closed it the moment the
 	// builder returned -- before a single request had been served. Closing is
 	// left to process exit.
-	publish, _, err := eventbus.New(conf)
-	if err != nil {
-		panic(err)
-	}
+	publish, _ := eventbus.New(conf)
 
-	// Worth a line at startup: which broker this writes to is otherwise
-	// invisible until something downstream notices events are missing.
-	log.Info("event producer configured", zap.String("producer_type", conf.ProducerType))
+	// Worth a line at startup: where events go is otherwise invisible until
+	// something downstream notices they are missing.
+	log.Info("event producer configured",
+		zap.String("nats_url", conf.NatsConfig.URL),
+		zap.String("subject", conf.NatsConfig.ProducerSubject))
 
 	database := db.NewDatabase(conf.DBConfig)
 	animeRepository := anime2.NewAnimeRepository(database)
