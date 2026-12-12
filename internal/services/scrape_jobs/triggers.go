@@ -1,0 +1,430 @@
+package scrape_jobs
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Kind names a type of scrape the admin panel can start.
+type Kind string
+
+const (
+	// KindSeasonal scrapes one MAL season, e.g. WINTER_2027.
+	KindSeasonal Kind = "seasonal"
+	// KindYear re-scrapes every anime the catalogue holds for one year.
+	KindYear Kind = "year"
+	// KindAnime re-scrapes anime pages: all, only new ones, or chosen titles.
+	KindAnime Kind = "anime"
+	// KindManga re-scrapes manga pages: all, or chosen titles.
+	KindManga Kind = "manga"
+	// KindCollect walks MAL's index for links to scrape later.
+	KindCollect Kind = "collect"
+	// KindCronJob runs one of the scheduled CronJobs now, unchanged.
+	KindCronJob Kind = "cronjob"
+)
+
+// Scope narrows an anime or manga re-scrape.
+type Scope string
+
+const (
+	ScopeAll    Scope = "all"
+	ScopeNew    Scope = "new"
+	ScopeTitles Scope = "titles"
+)
+
+// The scraper's --data values. "main" (metadata and seasons) is always
+// scraped; the others are the expensive extra crawls.
+var dataTypes = map[string]bool{"main": true, "characters": true, "episodes": true}
+
+var seasons = map[string]bool{"WINTER": true, "SPRING": true, "SUMMER": true, "FALL": true}
+
+const (
+	scraperEntrypoint = "/usr/src/app/main.js"
+	maxTitles         = 200
+	maxConcurrency    = 5
+	maxDays           = 365
+	maxMangaPages     = 1700
+)
+
+// ErrInvalidTrigger wraps every validation failure, so the HTTP layer can tell
+// a bad request from a cluster error.
+var ErrInvalidTrigger = errors.New("invalid trigger")
+
+// TriggerRequest is what the admin panel sends. Which fields matter depends on
+// Kind; the rest are ignored.
+type TriggerRequest struct {
+	Kind Kind `json:"kind"`
+
+	// seasonal
+	Season string `json:"season,omitempty"`
+	// seasonal, year
+	Year int `json:"year,omitempty"`
+
+	// anime, manga
+	Scope Scope `json:"scope,omitempty"`
+	// anime with scope new: only anime added in the last Days days (0 = all new)
+	Days int `json:"days,omitempty"`
+	// anime and manga with scope titles: MAL URLs or bare MAL IDs
+	Titles []string `json:"titles,omitempty"`
+
+	// seasonal, year, anime: which extra crawls to run (empty = all)
+	Data []string `json:"data,omitempty"`
+
+	// collect: "anime" or "manga"
+	Target string `json:"target,omitempty"`
+	// collect manga: ranking pages to walk (0 = the scraper's default)
+	Pages int `json:"pages,omitempty"`
+
+	// cronjob: which CronJob to run
+	CronJob string `json:"cronJob,omitempty"`
+
+	// Puppeteer concurrency; defaults to 1, which is what the scheduled
+	// jobs use to stay under MAL's rate limit.
+	Concurrency int `json:"concurrency,omitempty"`
+
+	// Start even when another scrape is already running.
+	Force bool `json:"force,omitempty"`
+}
+
+// JobPlan is a validated trigger: which CronJob to copy the pod from, and what
+// to run in it instead of the CronJob's own command.
+type JobPlan struct {
+	Kind Kind
+	// BaseCronJob is the CronJob whose job template (image, env, resources)
+	// the new Job copies.
+	BaseCronJob string
+	// Command and Args replace the container's; both nil keeps the CronJob's.
+	Command []string
+	Args    []string
+	// Summary is a one-line description shown in the run list.
+	Summary string
+	// Scraper marks a run that crawls MAL, which only one should do at a time.
+	Scraper bool
+}
+
+// Catalogue holds the CronJob names triggers are built on.
+type Catalogue struct {
+	// ScraperCronJob supplies the anime_scraper pod for every MAL scrape.
+	ScraperCronJob string
+	// RunnableCronJobs may be started as-is with KindCronJob.
+	RunnableCronJobs []string
+	// ScraperCronJobs are the CronJobs that crawl MAL, for the one-at-a-time rule.
+	ScraperCronJobs []string
+	// Now is injectable for tests.
+	Now func() time.Time
+}
+
+// Plan validates req and turns it into a JobPlan.
+func (c Catalogue) Plan(req TriggerRequest) (JobPlan, error) {
+	switch req.Kind {
+	case KindSeasonal:
+		return c.planSeasonal(req)
+	case KindYear:
+		return c.planYear(req)
+	case KindAnime:
+		return c.planAnime(req)
+	case KindManga:
+		return c.planManga(req)
+	case KindCollect:
+		return c.planCollect(req)
+	case KindCronJob:
+		return c.planCronJob(req)
+	default:
+		return JobPlan{}, invalid("unknown kind %q", req.Kind)
+	}
+}
+
+func (c Catalogue) planSeasonal(req TriggerRequest) (JobPlan, error) {
+	season := strings.ToUpper(strings.TrimSpace(req.Season))
+	if !seasons[season] {
+		return JobPlan{}, invalid("season must be one of WINTER, SPRING, SUMMER, FALL")
+	}
+	if err := c.checkYear(req.Year); err != nil {
+		return JobPlan{}, err
+	}
+	wanted, err := normalizeData(req.Data)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	data := dataFlag(wanted)
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	seasonYear := fmt.Sprintf("%s_%d", season, req.Year)
+	args := []string{scraperEntrypoint, "seasonal", "--season", seasonYear, "--headless", "--limit", concurrency}
+	args = append(args, data...)
+
+	return c.scraperPlan(KindSeasonal, args, "Season "+seasonYear+describeData(wanted)), nil
+}
+
+func (c Catalogue) planYear(req TriggerRequest) (JobPlan, error) {
+	if err := c.checkYear(req.Year); err != nil {
+		return JobPlan{}, err
+	}
+	wanted, err := normalizeData(req.Data)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	data := dataFlag(wanted)
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	args := []string{scraperEntrypoint, "year", strconv.Itoa(req.Year), "--headless", "--limit", concurrency}
+	args = append(args, data...)
+
+	return c.scraperPlan(KindYear, args, fmt.Sprintf("Year %d%s", req.Year, describeData(wanted))), nil
+}
+
+func (c Catalogue) planAnime(req TriggerRequest) (JobPlan, error) {
+	wanted, err := normalizeData(req.Data)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	data := dataFlag(wanted)
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	args := []string{scraperEntrypoint, "scrape", "--site", "myanimelist", "--headless", "--limit", concurrency}
+	var summary string
+
+	switch req.Scope {
+	case ScopeAll:
+		summary = "All anime"
+	case ScopeNew:
+		if req.Days < 0 || req.Days > maxDays {
+			return JobPlan{}, invalid("days must be between 0 and %d", maxDays)
+		}
+		args = append(args, "--new")
+		summary = "New anime"
+		if req.Days > 0 {
+			args = append(args, "--days", strconv.Itoa(req.Days))
+			summary = fmt.Sprintf("Anime added in the last %d days", req.Days)
+		}
+	case ScopeTitles:
+		urls, err := malURLs("anime", req.Titles)
+		if err != nil {
+			return JobPlan{}, err
+		}
+		// Options come before the URLs so commander cannot read a URL as an
+		// option's value.
+		args = append(args, data...)
+		data = nil
+		args = append(args, urls...)
+		summary = describeTitles("anime", urls)
+	default:
+		return JobPlan{}, invalid("scope must be all, new or titles")
+	}
+	args = append(args, data...)
+
+	return c.scraperPlan(KindAnime, args, summary+describeData(wanted)), nil
+}
+
+func (c Catalogue) planManga(req TriggerRequest) (JobPlan, error) {
+	if len(req.Data) > 0 {
+		return JobPlan{}, invalid("manga scrapes have no data selection")
+	}
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	args := []string{scraperEntrypoint, "scrape", "manga", "--headless", "--limit", concurrency}
+	var summary string
+
+	switch req.Scope {
+	case ScopeAll:
+		summary = "All manga"
+	case ScopeTitles:
+		urls, err := malURLs("manga", req.Titles)
+		if err != nil {
+			return JobPlan{}, err
+		}
+		args = append(args, urls...)
+		summary = describeTitles("manga", urls)
+	default:
+		return JobPlan{}, invalid("scope must be all or titles")
+	}
+
+	return c.scraperPlan(KindManga, args, summary), nil
+}
+
+func (c Catalogue) planCollect(req TriggerRequest) (JobPlan, error) {
+	concurrency, err := concurrencyFlag(req.Concurrency)
+	if err != nil {
+		return JobPlan{}, err
+	}
+	switch req.Target {
+	case "anime":
+		args := []string{scraperEntrypoint, "collect", "--site", "myanimelist", "--headless", "--limit", concurrency}
+		return c.scraperPlan(KindCollect, args, "Collect anime links"), nil
+	case "manga":
+		if req.Pages < 0 || req.Pages > maxMangaPages {
+			return JobPlan{}, invalid("pages must be between 0 and %d", maxMangaPages)
+		}
+		args := []string{scraperEntrypoint, "collect", "manga", "--headless", "--limit", concurrency}
+		summary := "Collect manga links"
+		if req.Pages > 0 {
+			args = append(args, "--pages", strconv.Itoa(req.Pages))
+			summary = fmt.Sprintf("Collect manga links (%d pages)", req.Pages)
+		}
+		return c.scraperPlan(KindCollect, args, summary), nil
+	default:
+		return JobPlan{}, invalid("target must be anime or manga")
+	}
+}
+
+func (c Catalogue) planCronJob(req TriggerRequest) (JobPlan, error) {
+	for _, name := range c.RunnableCronJobs {
+		if name == req.CronJob {
+			return JobPlan{
+				Kind:        KindCronJob,
+				BaseCronJob: name,
+				Summary:     "Run " + name + " now",
+				Scraper:     c.isScraperCronJob(name),
+			}, nil
+		}
+	}
+
+	return JobPlan{}, invalid("cronJob must be one of %s", strings.Join(c.RunnableCronJobs, ", "))
+}
+
+// scraperPlan runs `node <args>` in the anime_scraper pod; args starts with
+// the script path.
+func (c Catalogue) scraperPlan(kind Kind, args []string, summary string) JobPlan {
+	return JobPlan{
+		Kind:        kind,
+		BaseCronJob: c.ScraperCronJob,
+		Command:     []string{"node"},
+		Args:        args,
+		Summary:     summary,
+		Scraper:     true,
+	}
+}
+
+func (c Catalogue) isScraperCronJob(name string) bool {
+	for _, n := range c.ScraperCronJobs {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Catalogue) checkYear(year int) error {
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
+	// MAL's seasons start in 1917; the next year's seasons are announced
+	// well ahead, so allow up to two years out.
+	if year < 1917 || year > now().UTC().Year()+2 {
+		return invalid("year must be between 1917 and %d", now().UTC().Year()+2)
+	}
+	return nil
+}
+
+func concurrencyFlag(n int) (string, error) {
+	if n == 0 {
+		n = 1
+	}
+	if n < 1 || n > maxConcurrency {
+		return "", invalid("concurrency must be between 1 and %d", maxConcurrency)
+	}
+	return strconv.Itoa(n), nil
+}
+
+// normalizeData lowercases and de-duplicates --data values, refusing unknown ones.
+func normalizeData(data []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range data {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if !dataTypes[d] {
+			return nil, invalid("data must be any of main, characters, episodes")
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func dataFlag(data []string) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	return []string{"--data", strings.Join(data, ",")}
+}
+
+var malIDPattern = regexp.MustCompile(`^\d{1,9}$`)
+
+// malURLs turns pasted MAL URLs or bare IDs into canonical page URLs, refusing
+// anything that is not a MAL page of the given type.
+func malURLs(kind string, titles []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range titles {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		id, err := malID(kind, t)
+		if err != nil {
+			return nil, err
+		}
+		u := fmt.Sprintf("https://myanimelist.net/%s/%s", kind, id)
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	if len(out) == 0 {
+		return nil, invalid("titles needs at least one MAL %s URL or ID", kind)
+	}
+	if len(out) > maxTitles {
+		return nil, invalid("at most %d titles per run", maxTitles)
+	}
+	return out, nil
+}
+
+func malID(kind, t string) (string, error) {
+	if malIDPattern.MatchString(t) {
+		return t, nil
+	}
+	u, err := url.Parse(t)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", invalid("%q is not a MAL %s URL or ID", t, kind)
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if host != "myanimelist.net" || len(parts) < 2 || parts[0] != kind || !malIDPattern.MatchString(parts[1]) {
+		return "", invalid("%q is not a MAL %s URL or ID", t, kind)
+	}
+	return parts[1], nil
+}
+
+func describeData(data []string) string {
+	if len(data) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(data, ", ") + ")"
+}
+
+func describeTitles(kind string, urls []string) string {
+	if len(urls) == 1 {
+		return "1 " + kind + " title"
+	}
+	return fmt.Sprintf("%d %s titles", len(urls), kind)
+}
+
+func invalid(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidTrigger, fmt.Sprintf(format, a...))
+}
