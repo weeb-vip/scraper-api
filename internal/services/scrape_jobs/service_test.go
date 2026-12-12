@@ -1,0 +1,289 @@
+package scrape_jobs
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const ns = "weeb"
+
+var clock = time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+func cronJob(name, command string) *batchv1.CronJob {
+	ttl := int32(172800)
+	return &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 0 * * 1",
+			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{
+				TTLSecondsAfterFinished: &ttl,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/name": name}},
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyOnFailure,
+						Containers: []corev1.Container{{
+							Name:    name,
+							Image:   "harbor.floret.dev/weeb-vip/anime_scraper:1.25.0",
+							Command: []string{"sh"},
+							Args:    []string{"-c", command},
+							Env:     []corev1.EnvVar{{Name: "PGHOST", Value: "myanimelist-postgres.weeb.svc.cluster.local"}},
+						}},
+					},
+				},
+			}},
+		},
+	}
+}
+
+// scheduledJob is a Job the CronJob controller started.
+func scheduledJob(name, cron string, created time.Time, conds ...batchv1.JobCondition) *batchv1.Job {
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ns,
+			CreationTimestamp: metav1.NewTime(created),
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "CronJob", Name: cron}},
+		},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: cron, Command: []string{"./main"}, Args: []string{"sync"}}},
+		}}},
+		Status: batchv1.JobStatus{Conditions: conds},
+	}
+}
+
+func pod(name, job string, phase corev1.PodPhase) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ns,
+			Labels:            map[string]string{labelJobName: job},
+			CreationTimestamp: metav1.NewTime(clock),
+		},
+		Status: corev1.PodStatus{Phase: phase},
+	}
+}
+
+func complete() batchv1.JobCondition {
+	return batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}
+}
+
+func newService(objs ...runtime.Object) (*ScrapeJobService, *fake.Clientset) {
+	client := fake.NewSimpleClientset(objs...)
+	// The API server stamps creation times; the fake does not.
+	client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		job.CreationTimestamp = metav1.NewTime(clock)
+		return false, nil, nil
+	})
+	svc := NewScrapeJobService(client, ns, testCatalogue()).(*ScrapeJobService)
+	svc.now = func() time.Time { return clock }
+	svc.pollPeriod = time.Millisecond
+	svc.settleTimeout = 0
+	return svc, client
+}
+
+func TestTriggerCopiesTheCronJobAndSwapsTheCommand(t *testing.T) {
+	svc, client := newService(cronJob("anime-scraper", "node /usr/src/app/main.js scrape new"))
+	ctx := context.Background()
+
+	run, err := svc.Trigger(ctx, TriggerRequest{Kind: KindSeasonal, Season: "WINTER", Year: 2027}, "admin@example.com")
+	require.NoError(t, err)
+	assert.Regexp(t, `^scrape-seasonal-20261212-100000-[0-9a-f]{4}$`, run.Name)
+	assert.Equal(t, "Season WINTER_2027", run.Summary)
+	assert.Equal(t, "admin@example.com", run.TriggeredBy)
+	assert.Equal(t, StatusPending, run.Status)
+	assert.False(t, run.Scheduled)
+
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, "harbor.floret.dev/weeb-vip/anime_scraper:1.25.0", c.Image, "image comes from the CronJob")
+	assert.Equal(t, "myanimelist-postgres.weeb.svc.cluster.local", c.Env[0].Value, "env comes from the CronJob")
+	assert.Equal(t, []string{"node"}, c.Command)
+	assert.Equal(t, []string{scraperEntrypoint, "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"}, c.Args)
+	assert.Equal(t, corev1.RestartPolicyNever, job.Spec.Template.Spec.RestartPolicy)
+	assert.Equal(t, int32(0), *job.Spec.BackoffLimit)
+	assert.Equal(t, int32(172800), *job.Spec.TTLSecondsAfterFinished)
+	assert.Equal(t, "true", job.Spec.Template.Labels[labelRun])
+	assert.Equal(t, "anime-scraper", job.Spec.Template.Labels["app.kubernetes.io/name"], "keeps the template's labels")
+	assert.Empty(t, job.OwnerReferences, "not owned by the CronJob, so its history limit cannot prune it")
+
+	cron, err := client.BatchV1().CronJobs(ns).Get(ctx, "anime-scraper", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sh"}, cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Command, "CronJob untouched")
+}
+
+func TestTriggerCronJobKeepsItsCommand(t *testing.T) {
+	svc, client := newService(cronJob("tvdb-sync", "./main sync"))
+	run, err := svc.Trigger(context.Background(), TriggerRequest{Kind: KindCronJob, CronJob: "tvdb-sync"}, "a")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(context.Background(), run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sh"}, job.Spec.Template.Spec.Containers[0].Command)
+	assert.Equal(t, "tvdb-sync", run.CronJob)
+}
+
+func TestTriggerRefusesASecondScrape(t *testing.T) {
+	running := scheduledJob("anime-scraper-123", "anime-scraper", clock)
+	svc, _ := newService(cronJob("anime-scraper", "x"), cronJob("tvdb-sync", "y"), running)
+	ctx := context.Background()
+
+	_, err := svc.Trigger(ctx, TriggerRequest{Kind: KindManga, Scope: ScopeAll}, "a")
+	assert.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "anime-scraper-123")
+
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindManga, Scope: ScopeAll, Force: true}, "a")
+	assert.NoError(t, err, "force starts it anyway")
+
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindCronJob, CronJob: "tvdb-sync"}, "a")
+	assert.NoError(t, err, "tvdb-sync does not crawl MAL, so it is not blocked")
+}
+
+func TestTriggerAllowedOnceTheOtherScrapeFinished(t *testing.T) {
+	done := scheduledJob("anime-scraper-123", "anime-scraper", clock, complete())
+	svc, _ := newService(cronJob("anime-scraper", "x"), done)
+	_, err := svc.Trigger(context.Background(), TriggerRequest{Kind: KindManga, Scope: ScopeAll}, "a")
+	assert.NoError(t, err)
+}
+
+func TestTriggerInvalidCreatesNothing(t *testing.T) {
+	svc, client := newService(cronJob("anime-scraper", "x"))
+	_, err := svc.Trigger(context.Background(), TriggerRequest{Kind: KindSeasonal, Season: "NOPE"}, "a")
+	assert.ErrorIs(t, err, ErrInvalidTrigger)
+	jobs, _ := client.BatchV1().Jobs(ns).List(context.Background(), metav1.ListOptions{})
+	assert.Empty(t, jobs.Items)
+}
+
+func TestListShowsManualAndScheduledRunsOnly(t *testing.T) {
+	svc, _ := newService(
+		cronJob("anime-scraper", "x"),
+		scheduledJob("tvdb-sync-1", "tvdb-sync", clock.Add(-2*time.Hour), complete()),
+		scheduledJob("unrelated-1", "nats-stream-retention", clock.Add(-time.Hour), complete()),
+		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "migration", Namespace: ns}},
+		pod("tvdb-sync-1-abc", "tvdb-sync-1", corev1.PodSucceeded),
+	)
+	ctx := context.Background()
+	_, err := svc.Trigger(ctx, TriggerRequest{Kind: KindYear, Year: 2026}, "a")
+	require.NoError(t, err)
+
+	runs, err := svc.List(ctx, 0)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	assert.Equal(t, "Year 2026", runs[0].Summary, "newest first")
+	assert.Equal(t, "tvdb-sync-1", runs[1].Name)
+	assert.True(t, runs[1].Scheduled)
+	assert.Equal(t, StatusSucceeded, runs[1].Status)
+	assert.Equal(t, "tvdb-sync-1-abc", runs[1].Pod)
+	assert.Equal(t, []string{"./main", "sync"}, runs[1].Command)
+}
+
+func TestStatusFromJobAndPod(t *testing.T) {
+	failed := scheduledJob("j", "anime-scraper", clock, batchv1.JobCondition{
+		Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded", Message: "Job has reached the specified backoff limit",
+	})
+	svc, _ := newService()
+	run := svc.toRun(*failed, nil)
+	assert.Equal(t, StatusFailed, run.Status)
+	assert.Equal(t, "BackoffLimitExceeded: Job has reached the specified backoff limit", run.Reason)
+
+	active := scheduledJob("j", "anime-scraper", clock)
+	active.Status.Active = 1
+	assert.Equal(t, StatusRunning, svc.toRun(*active, pod("p", "j", corev1.PodRunning)).Status)
+
+	pending := pod("p", "j", corev1.PodPending)
+	pending.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{
+		Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"},
+	}}}
+	run = svc.toRun(*active, pending)
+	assert.Equal(t, StatusPending, run.Status)
+	assert.Equal(t, "ImagePullBackOff", run.Reason)
+}
+
+func TestGetAndCancelOnlyTouchScrapeJobs(t *testing.T) {
+	svc, client := newService(
+		cronJob("anime-scraper", "x"),
+		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "migration", Namespace: ns}},
+	)
+	ctx := context.Background()
+
+	_, err := svc.Get(ctx, "migration")
+	assert.ErrorIs(t, err, ErrNotFound, "other Jobs are invisible")
+	assert.ErrorIs(t, svc.Cancel(ctx, "migration"), ErrNotFound)
+	_, err = client.BatchV1().Jobs(ns).Get(ctx, "migration", metav1.GetOptions{})
+	assert.NoError(t, err, "and are not deleted")
+
+	run, err := svc.Trigger(ctx, TriggerRequest{Kind: KindManga, Scope: ScopeAll}, "a")
+	require.NoError(t, err)
+	require.NoError(t, svc.Cancel(ctx, run.Name))
+	_, err = svc.Get(ctx, run.Name)
+	assert.ErrorIs(t, err, ErrNotFound)
+	assert.ErrorIs(t, svc.Cancel(ctx, "nope"), ErrNotFound)
+}
+
+func collect(t *testing.T, svc *ScrapeJobService, name string, opts LogOptions) []Event {
+	t.Helper()
+	var events []Event
+	err := svc.StreamLogs(context.Background(), name, opts, func(e Event) error {
+		events = append(events, e)
+		return nil
+	})
+	require.NoError(t, err)
+	return events
+}
+
+func TestStreamLogsOfAFinishedRun(t *testing.T) {
+	svc, _ := newService(
+		scheduledJob("tvdb-sync-1", "tvdb-sync", clock, complete()),
+		pod("tvdb-sync-1-abc", "tvdb-sync-1", corev1.PodSucceeded),
+	)
+	events := collect(t, svc, "tvdb-sync-1", LogOptions{Follow: true})
+	require.Len(t, events, 2)
+	assert.Equal(t, Event{Type: EventLog, Data: "fake logs"}, events[0], "the fake clientset's log body")
+	assert.Equal(t, EventEnd, events[1].Type)
+	assert.Equal(t, StatusSucceeded, events[1].Run.Status)
+}
+
+func TestStreamLogsWithoutAPodYet(t *testing.T) {
+	svc, _ := newService(scheduledJob("tvdb-sync-1", "tvdb-sync", clock))
+	events := collect(t, svc, "tvdb-sync-1", LogOptions{Follow: false})
+	require.Len(t, events, 1)
+	assert.Equal(t, EventEnd, events[0].Type)
+	assert.Equal(t, StatusPending, events[0].Run.Status)
+}
+
+func TestStreamLogsWaitsForThePodToStart(t *testing.T) {
+	p := pod("tvdb-sync-1-abc", "tvdb-sync-1", corev1.PodPending)
+	svc, client := newService(scheduledJob("tvdb-sync-1", "tvdb-sync", clock), p)
+
+	var events []Event
+	err := svc.StreamLogs(context.Background(), "tvdb-sync-1", LogOptions{Follow: true}, func(e Event) error {
+		events = append(events, e)
+		if e.Type == EventStatus {
+			// The pod starts while the stream waits.
+			started := p.DeepCopy()
+			started.Status.Phase = corev1.PodSucceeded
+			_, err := client.CoreV1().Pods(ns).UpdateStatus(context.Background(), started, metav1.UpdateOptions{})
+			require.NoError(t, err)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	assert.Equal(t, Event{Type: EventStatus, Data: "waiting for the pod to start"}, events[0])
+	assert.Equal(t, EventLog, events[1].Type)
+	assert.Equal(t, EventEnd, events[2].Type)
+}
+
+func TestStreamLogsRefusesOtherJobs(t *testing.T) {
+	svc, _ := newService(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "migration", Namespace: ns}})
+	err := svc.StreamLogs(context.Background(), "migration", LogOptions{}, func(Event) error { return nil })
+	assert.ErrorIs(t, err, ErrNotFound)
+}
