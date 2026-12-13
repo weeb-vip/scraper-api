@@ -46,6 +46,10 @@ const (
 // scraped; the others are the expensive extra crawls.
 var dataTypes = map[string]bool{"main": true, "characters": true, "episodes": true}
 
+// mangaDataTypes are the --data values a manga scrape takes: a manga page
+// queues a characters crawl and nothing else.
+var mangaDataTypes = map[string]bool{"main": true, "characters": true}
+
 var seasons = map[string]bool{"WINTER": true, "SPRING": true, "SUMMER": true, "FALL": true}
 
 const (
@@ -80,7 +84,8 @@ type TriggerRequest struct {
 	// anime and manga with scope titles: MAL URLs or bare MAL IDs
 	Titles []string `json:"titles,omitempty"`
 
-	// seasonal, year, anime: which extra crawls to run (empty = all)
+	// seasonal, year, anime, items: which extra crawls to run (empty = all).
+	// manga: main and characters only (manga have no episodes).
 	Data []string `json:"data,omitempty"`
 
 	// collect: "anime" or "manga"
@@ -263,14 +268,17 @@ func (c Catalogue) planAnime(req TriggerRequest) (JobPlan, error) {
 }
 
 func (c Catalogue) planManga(req TriggerRequest) (JobPlan, error) {
-	if len(req.Data) > 0 {
-		return JobPlan{}, invalid("manga scrapes have no data selection")
+	wanted, err := normalizeMangaData(req.Data)
+	if err != nil {
+		return JobPlan{}, err
 	}
 	concurrency, err := concurrencyFlag(req.Concurrency)
 	if err != nil {
 		return JobPlan{}, err
 	}
+	// --data before any URLs, as for anime.
 	args := []string{"scrape", "manga", "--headless", "--limit", concurrency}
+	args = append(args, dataFlag(wanted)...)
 	var summary string
 
 	switch req.Scope {
@@ -287,7 +295,7 @@ func (c Catalogue) planManga(req TriggerRequest) (JobPlan, error) {
 		return JobPlan{}, invalid("scope must be all or titles")
 	}
 
-	return c.scraperPlan(KindManga, args, summary), nil
+	return c.scraperPlan(KindManga, args, summary+describeData(wanted)), nil
 }
 
 func (c Catalogue) planCollect(req TriggerRequest) (JobPlan, error) {
@@ -489,6 +497,24 @@ func normalizeData(data []string) ([]string, error) {
 	return out, nil
 }
 
+// normalizeMangaData is normalizeData for a manga scrape, which takes only
+// main and characters.
+func normalizeMangaData(data []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, d := range data {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if !mangaDataTypes[d] {
+			return nil, invalid("manga data must be any of main, characters")
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
 func dataFlag(data []string) []string {
 	if len(data) == 0 {
 		return nil
@@ -563,7 +589,8 @@ func invalid(format string, a ...any) error {
 
 // scraperCommand is how a container running image starts the scraper CLI with
 // args: the Go port's binary (under tini, which reaps Chromium's children), or
-// node with the Node scraper's script.
+// node with the Node scraper's script. The Node scraper's `scrape manga` has
+// no --data, so it is dropped there: that run scrapes characters too.
 func scraperCommand(image string, args []string) (command, fullArgs []string) {
 	name := image
 	if i := strings.LastIndex(name, "@"); i >= 0 {
@@ -575,5 +602,21 @@ func scraperCommand(image string, args []string) (command, fullArgs []string) {
 	if name[strings.LastIndex(name, "/")+1:] == goScraperImage {
 		return []string{"/sbin/tini", "--", "anime-scraper"}, append([]string{}, args...)
 	}
-	return []string{"node"}, append([]string{nodeScraperEntrypoint}, args...)
+	return []string{"node"}, append([]string{nodeScraperEntrypoint}, nodeArgs(args)...)
+}
+
+// nodeArgs drops --data from `scrape manga`, which the Node scraper refuses.
+func nodeArgs(args []string) []string {
+	if len(args) < 2 || args[0] != "scrape" || args[1] != "manga" {
+		return args
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--data" && i+1 < len(args) {
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
 }
