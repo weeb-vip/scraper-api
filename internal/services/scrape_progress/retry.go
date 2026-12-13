@@ -153,22 +153,29 @@ func itemSpec(item repo.ScrapeRunItem) string {
 }
 
 var kindNouns = map[string][2]string{
-	"season":     {"season page", "season pages"},
-	"anime":      {"anime", "anime"},
-	"cast":       {"cast list", "cast lists"},
-	"episodes":   {"episode list", "episode lists"},
-	"character":  {"character", "characters"},
-	"person":     {"voice actor", "voice actors"},
-	"manga":      {"manga", "manga"},
-	"manga_cast": {"manga cast list", "manga cast lists"},
-	"listing":    {"listing page", "listing pages"},
-	"anilist":    {"AniList title", "AniList titles"},
+	"season":       {"season page", "season pages"},
+	"anime":        {"anime", "anime"},
+	"cast":         {"cast list", "cast lists"},
+	"episodes":     {"episode list", "episode lists"},
+	"character":    {"character", "characters"},
+	"person":       {"voice actor", "voice actors"},
+	"manga":        {"manga", "manga"},
+	"manga_cast":   {"manga cast list", "manga cast lists"},
+	"listing":      {"listing page", "listing pages"},
+	"anilist":      {"AniList title", "AniList titles"},
+	"mangadex":     {"MangaDex title", "MangaDex titles"},
+	"mangaupdates": {"MangaUpdates series", "MangaUpdates series"},
 }
 
 // notRetried says why an item of kind is not in a retry.
 func notRetried(kind string) string {
-	if kind == "anilist" {
+	switch kind {
+	case "anilist":
 		return "an AniList title is synced again by starting another AniList sync"
+	case "mangadex":
+		return "a MangaDex title is synced again by running another MangaDex sync"
+	case "mangaupdates":
+		return "a MangaUpdates series is synced again by running another MangaUpdates sync"
 	}
 	return "a " + kindNoun(kind, 1) + " is re-run by starting the scrape again"
 }

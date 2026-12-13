@@ -100,3 +100,26 @@ func TestRetrySkipsAniListTitles(t *testing.T) {
 	assert.Contains(t, plan.Skipped[0].Reason, "starting another AniList sync")
 	assert.True(t, validKind("anilist"), "a sync's items can be filtered by kind")
 }
+
+func TestRetrySkipsMangaSyncTitles(t *testing.T) {
+	assert.False(t, retryKinds["mangadex"], "a MangaDex sync item is never retried")
+	assert.False(t, retryKinds["mangaupdates"], "a MangaUpdates sync item is never retried")
+
+	plan := PlanRetry("scrape-manga-sync-1", []repo.ScrapeRunItem{
+		failedItem("mangadex:a96676e5-8ae2-425e-b549-7f15dd34a6d8", "mangadex", "https://mangadex.org/title/a96676e5-8ae2-425e-b549-7f15dd34a6d8", `{"type":"mangadex","id":"a96676e5-8ae2-425e-b549-7f15dd34a6d8"}`),
+		failedItem("mangaupdates:55099564912", "mangaupdates", "https://www.mangaupdates.com/series/55099564912", `{"type":"mangaupdates","id":"55099564912"}`),
+	}, 1)
+	assert.Equal(t, 0, plan.Retrying)
+	require.Len(t, plan.Skipped, 2)
+	assert.Equal(t, "mangadex", plan.Skipped[0].Kind)
+	assert.Contains(t, plan.Skipped[0].Reason, "another MangaDex sync")
+	assert.Equal(t, "mangaupdates", plan.Skipped[1].Kind)
+	assert.Contains(t, plan.Skipped[1].Reason, "another MangaUpdates sync")
+
+	assert.Equal(t, "MangaDex title", kindNoun("mangadex", 1))
+	assert.Equal(t, "MangaDex titles", kindNoun("mangadex", 2))
+	assert.Equal(t, "MangaUpdates series", kindNoun("mangaupdates", 1))
+	assert.Equal(t, "MangaUpdates series", kindNoun("mangaupdates", 3))
+	assert.True(t, validKind("mangadex"), "a sync's items can be filtered by kind")
+	assert.True(t, validKind("mangaupdates"), "a sync's items can be filtered by kind")
+}
