@@ -49,11 +49,14 @@ var dataTypes = map[string]bool{"main": true, "characters": true, "episodes": tr
 var seasons = map[string]bool{"WINTER": true, "SPRING": true, "SUMMER": true, "FALL": true}
 
 const (
-	scraperEntrypoint = "/usr/src/app/main.js"
-	maxTitles         = 200
-	maxConcurrency    = 5
-	maxDays           = 365
-	maxMangaPages     = 1700
+	// nodeScraperEntrypoint is the Node scraper's script (weeb-vip/anime_scraper).
+	nodeScraperEntrypoint = "/usr/src/app/main.js"
+	// goScraperImage is the Go port's image name (weeb-vip/anime-scraper-go).
+	goScraperImage = "anime-scraper-go"
+	maxTitles      = 200
+	maxConcurrency = 5
+	maxDays        = 365
+	maxMangaPages  = 1700
 )
 
 // ErrInvalidTrigger wraps every validation failure, so the HTTP layer can tell
@@ -114,6 +117,9 @@ type JobPlan struct {
 	// Command and Args replace the container's; both nil keeps the CronJob's.
 	Command []string
 	Args    []string
+	// ScraperCLI means Args are scraper CLI arguments (subcommand first), to
+	// run with whichever scraper the CronJob's image holds.
+	ScraperCLI bool
 	// Summary is a one-line description shown in the run list.
 	Summary string
 	// Scraper marks a run that crawls MAL, which only one should do at a time.
@@ -186,7 +192,7 @@ func (c Catalogue) planSeasonal(req TriggerRequest) (JobPlan, error) {
 		return JobPlan{}, err
 	}
 	seasonYear := fmt.Sprintf("%s_%d", season, req.Year)
-	args := []string{scraperEntrypoint, "seasonal", "--season", seasonYear, "--headless", "--limit", concurrency}
+	args := []string{"seasonal", "--season", seasonYear, "--headless", "--limit", concurrency}
 	args = append(args, data...)
 
 	return c.scraperPlan(KindSeasonal, args, "Season "+seasonYear+describeData(wanted)), nil
@@ -205,7 +211,7 @@ func (c Catalogue) planYear(req TriggerRequest) (JobPlan, error) {
 	if err != nil {
 		return JobPlan{}, err
 	}
-	args := []string{scraperEntrypoint, "year", strconv.Itoa(req.Year), "--headless", "--limit", concurrency}
+	args := []string{"year", strconv.Itoa(req.Year), "--headless", "--limit", concurrency}
 	args = append(args, data...)
 
 	return c.scraperPlan(KindYear, args, fmt.Sprintf("Year %d%s", req.Year, describeData(wanted))), nil
@@ -221,7 +227,7 @@ func (c Catalogue) planAnime(req TriggerRequest) (JobPlan, error) {
 	if err != nil {
 		return JobPlan{}, err
 	}
-	args := []string{scraperEntrypoint, "scrape", "--site", "myanimelist", "--headless", "--limit", concurrency}
+	args := []string{"scrape", "--site", "myanimelist", "--headless", "--limit", concurrency}
 	var summary string
 
 	switch req.Scope {
@@ -264,7 +270,7 @@ func (c Catalogue) planManga(req TriggerRequest) (JobPlan, error) {
 	if err != nil {
 		return JobPlan{}, err
 	}
-	args := []string{scraperEntrypoint, "scrape", "manga", "--headless", "--limit", concurrency}
+	args := []string{"scrape", "manga", "--headless", "--limit", concurrency}
 	var summary string
 
 	switch req.Scope {
@@ -291,13 +297,13 @@ func (c Catalogue) planCollect(req TriggerRequest) (JobPlan, error) {
 	}
 	switch req.Target {
 	case "anime":
-		args := []string{scraperEntrypoint, "collect", "--site", "myanimelist", "--headless", "--limit", concurrency}
+		args := []string{"collect", "--site", "myanimelist", "--headless", "--limit", concurrency}
 		return c.scraperPlan(KindCollect, args, "Collect anime links"), nil
 	case "manga":
 		if req.Pages < 0 || req.Pages > maxMangaPages {
 			return JobPlan{}, invalid("pages must be between 0 and %d", maxMangaPages)
 		}
-		args := []string{scraperEntrypoint, "collect", "manga", "--headless", "--limit", concurrency}
+		args := []string{"collect", "manga", "--headless", "--limit", concurrency}
 		summary := "Collect manga links"
 		if req.Pages > 0 {
 			args = append(args, "--pages", strconv.Itoa(req.Pages))
@@ -341,7 +347,7 @@ func (c Catalogue) planItems(req TriggerRequest) (JobPlan, error) {
 		return JobPlan{}, err
 	}
 	counts := map[string]int{}
-	args := []string{scraperEntrypoint, "items", "--headless", "--limit", concurrency}
+	args := []string{"items", "--headless", "--limit", concurrency}
 	args = append(args, dataFlag(wanted)...)
 	for _, item := range req.Items {
 		kind, err := checkItem(item)
@@ -420,13 +426,14 @@ func (c Catalogue) planCronJob(req TriggerRequest) (JobPlan, error) {
 	return JobPlan{}, invalid("cronJob must be one of %s", strings.Join(c.RunnableCronJobs, ", "))
 }
 
-// scraperPlan runs `node <args>` in the anime_scraper pod; args starts with
-// the script path.
+// scraperPlan runs the scraper CLI with args (its subcommand and flags) in a
+// pod copied from the scraper CronJob; buildJob picks the executable from the
+// CronJob's image.
 func (c Catalogue) scraperPlan(kind Kind, args []string, summary string) JobPlan {
 	return JobPlan{
 		Kind:        kind,
 		BaseCronJob: c.ScraperCronJob,
-		Command:     []string{"node"},
+		ScraperCLI:  true,
 		Args:        args,
 		Summary:     summary,
 		Scraper:     true,
@@ -552,4 +559,21 @@ func describeTitles(kind string, urls []string) string {
 
 func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidTrigger, fmt.Sprintf(format, a...))
+}
+
+// scraperCommand is how a container running image starts the scraper CLI with
+// args: the Go port's binary (under tini, which reaps Chromium's children), or
+// node with the Node scraper's script.
+func scraperCommand(image string, args []string) (command, fullArgs []string) {
+	name := image
+	if i := strings.LastIndex(name, "@"); i >= 0 {
+		name = name[:i]
+	}
+	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
+		name = name[:i]
+	}
+	if name[strings.LastIndex(name, "/")+1:] == goScraperImage {
+		return []string{"/sbin/tini", "--", "anime-scraper"}, append([]string{}, args...)
+	}
+	return []string{"node"}, append([]string{nodeScraperEntrypoint}, args...)
 }

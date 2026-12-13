@@ -61,7 +61,7 @@ func TestRetryOfPeopleUsesTheItemsCommandWithTheirData(t *testing.T) {
 	jp, err := (scrape_jobs.Catalogue{ScraperCronJob: "anime-scraper"}).Plan(plan.Request)
 	require.NoError(t, err)
 	assert.Equal(t, "Retry of r: 1 anime, 1 character, 1 voice actor", jp.Summary)
-	assert.Equal(t, []string{"/usr/src/app/main.js", "items", "--headless", "--limit", "1"}, jp.Args[:5])
+	assert.Equal(t, []string{"items", "--headless", "--limit", "1"}, jp.Args[:4])
 }
 
 func TestRetrySkipsWhatCannotBeRerunAndCapsTheRun(t *testing.T) {
