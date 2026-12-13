@@ -84,6 +84,20 @@ func TestPlanBuildsScraperCommands(t *testing.T) {
 			summary: "1 manga title",
 		},
 		{
+			name:    "all manga, metadata only",
+			req:     TriggerRequest{Kind: KindManga, Scope: ScopeAll, Data: []string{"main"}},
+			args:    []string{"scrape", "manga", "--headless", "--limit", "1", "--data", "main"},
+			summary: "All manga (main)",
+		},
+		{
+			name: "chosen manga with characters: options before URLs",
+			req: TriggerRequest{Kind: KindManga, Scope: ScopeTitles, Data: []string{"Main", "characters", "main"}, Concurrency: 2,
+				Titles: []string{"2", "https://myanimelist.net/manga/13/One_Piece"}},
+			args: []string{"scrape", "manga", "--headless", "--limit", "2", "--data", "main,characters",
+				"https://myanimelist.net/manga/2", "https://myanimelist.net/manga/13"},
+			summary: "2 manga titles (main, characters)",
+		},
+		{
 			name:    "collect anime links",
 			req:     TriggerRequest{Kind: KindCollect, Target: "anime"},
 			args:    []string{"collect", "--site", "myanimelist", "--headless", "--limit", "1"},
@@ -141,7 +155,8 @@ func TestPlanRejectsBadInput(t *testing.T) {
 		{"manga URL for anime", TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Titles: []string{"https://myanimelist.net/manga/2"}}},
 		{"option smuggled as title", TriggerRequest{Kind: KindManga, Scope: ScopeTitles, Titles: []string{"--file=/etc/passwd"}}},
 		{"manga has no new scope", TriggerRequest{Kind: KindManga, Scope: ScopeNew}},
-		{"manga has no data", TriggerRequest{Kind: KindManga, Scope: ScopeAll, Data: []string{"main"}}},
+		{"manga has no episodes", TriggerRequest{Kind: KindManga, Scope: ScopeAll, Data: []string{"main", "episodes"}}},
+		{"bad manga data", TriggerRequest{Kind: KindManga, Scope: ScopeAll, Data: []string{"images"}}},
 		{"bad collect target", TriggerRequest{Kind: KindCollect, Target: "users"}},
 		{"cronjob not allowed", TriggerRequest{Kind: KindCronJob, CronJob: "debezium"}},
 	}
@@ -222,4 +237,22 @@ func TestScraperCommandFollowsTheImage(t *testing.T) {
 		assert.Equal(t, append([]string{"/usr/src/app/main.js"}, args...), full, image)
 	}
 	assert.Len(t, args, 3, "the caller's slice is not modified")
+}
+
+func TestNodeScraperGetsNoMangaData(t *testing.T) {
+	args := []string{"scrape", "manga", "--headless", "--limit", "1", "--data", "main", "https://myanimelist.net/manga/2"}
+
+	// The Go scraper honours it.
+	_, full := scraperCommand("harbor.floret.dev/weeb-vip/anime-scraper-go:1.0.0", args)
+	assert.Equal(t, args, full)
+
+	// The Node scraper's `scrape manga` has no --data: dropped, not refused.
+	_, full = scraperCommand("harbor.floret.dev/weeb-vip/anime_scraper:1.26.1", args)
+	assert.Equal(t, []string{"/usr/src/app/main.js", "scrape", "manga", "--headless", "--limit", "1", "https://myanimelist.net/manga/2"}, full)
+	assert.Len(t, args, 8, "the caller's slice is not modified")
+
+	// Anime commands keep theirs on Node, which supports it.
+	anime := []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main"}
+	_, full = scraperCommand("harbor.floret.dev/weeb-vip/anime_scraper:1.26.1", anime)
+	assert.Equal(t, append([]string{"/usr/src/app/main.js"}, anime...), full)
 }
