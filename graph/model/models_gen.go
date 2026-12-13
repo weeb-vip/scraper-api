@@ -2,6 +2,12 @@
 
 package model
 
+import (
+	"time"
+
+	"github.com/99designs/gqlgen/graphql"
+)
+
 type APIInfo struct {
 	// API Info of the ScraperAPI
 	ScraperAPI *ScraperAPI `json:"scraperAPI"`
@@ -10,6 +16,15 @@ type APIInfo struct {
 }
 
 func (APIInfo) IsEntity() {}
+
+type CreateTagInput struct {
+	Slug        string  `json:"slug"`
+	Name        string  `json:"name"`
+	Category    string  `json:"category"`
+	IsAdult     *bool   `json:"isAdult,omitempty"`
+	ParentSlug  *string `json:"parentSlug,omitempty"`
+	Description *string `json:"description,omitempty"`
+}
 
 type Link struct {
 	// ID of the link
@@ -38,6 +53,68 @@ type SaveLinkInput struct {
 type ScraperAPI struct {
 	// Version of event scraper-api service
 	Version string `json:"version"`
+}
+
+// A source's tag mapped to a canonical tag, or ignored.
+type TagAlias struct {
+	Source    string `json:"source"`
+	SourceKey string `json:"sourceKey"`
+	// The canonical tag; null when ignored
+	TagSlug *string `json:"tagSlug,omitempty"`
+	Ignored bool    `json:"ignored"`
+	// "seed" for the starting list, otherwise the admin who mapped it
+	CreatedBy string `json:"createdBy"`
+	// Titles the source gives this tag
+	TitleCount int       `json:"titleCount"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// What an alias change did.
+type TagAliasChange struct {
+	Source    string `json:"source"`
+	SourceKey string `json:"sourceKey"`
+	// The tag it now maps to; null when ignored
+	Tag     *TaxonomyTag `json:"tag,omitempty"`
+	Ignored bool         `json:"ignored"`
+	// Titles whose tags were re-derived
+	RetaggedTitles int `json:"retaggedTitles"`
+}
+
+// A title that carries a source tag, to show what the tag means.
+type TagExampleMedia struct {
+	ID string `json:"id"`
+	// anime or work (manga, light novels...)
+	Kind string `json:"kind"`
+	// Null when the title is gone
+	Title *string `json:"title,omitempty"`
+}
+
+type TagPage struct {
+	Items   []*TaxonomyTag `json:"items"`
+	Total   int            `json:"total"`
+	Page    int            `json:"page"`
+	PerPage int            `json:"perPage"`
+}
+
+// A canonical tag. category is one of genre, theme, demographic, setting, content, format.
+type TaxonomyTag struct {
+	ID string `json:"id"`
+	// Lowercase kebab-case, e.g. slice-of-life
+	Slug        string  `json:"slug"`
+	Name        string  `json:"name"`
+	Category    string  `json:"category"`
+	Description *string `json:"description,omitempty"`
+	IsAdult     bool    `json:"isAdult"`
+	ParentSlug  *string `json:"parentSlug,omitempty"`
+	// Source tags mapped to this one
+	AliasCount int `json:"aliasCount"`
+	// Titles (anime and manga) carrying this tag
+	TitleCount int       `json:"titleCount"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	// The source tags mapped to this one
+	Aliases []*TagAlias `json:"aliases"`
 }
 
 type TheTVDBAnime struct {
@@ -86,4 +163,31 @@ type TheTVDBSearchInput struct {
 type TranslationTuple struct {
 	Key   *string `json:"key,omitempty"`
 	Value *string `json:"value,omitempty"`
+}
+
+// A source tag no alias covers yet: the review queue.
+type UnmappedTag struct {
+	Source    string           `json:"source"`
+	SourceKey string           `json:"sourceKey"`
+	Name      string           `json:"name"`
+	FirstSeen time.Time        `json:"firstSeen"`
+	LastSeen  time.Time        `json:"lastSeen"`
+	SeenCount int              `json:"seenCount"`
+	Example   *TagExampleMedia `json:"example,omitempty"`
+}
+
+type UnmappedTagPage struct {
+	Items   []*UnmappedTag `json:"items"`
+	Total   int            `json:"total"`
+	Page    int            `json:"page"`
+	PerPage int            `json:"perPage"`
+}
+
+// Fields left out are unchanged; parentSlug or description set to null clears it.
+type UpdateTagInput struct {
+	Name        *string                    `json:"name,omitempty"`
+	Category    *string                    `json:"category,omitempty"`
+	IsAdult     *bool                      `json:"isAdult,omitempty"`
+	ParentSlug  graphql.Omittable[*string] `json:"parentSlug,omitempty"`
+	Description graphql.Omittable[*string] `json:"description,omitempty"`
 }

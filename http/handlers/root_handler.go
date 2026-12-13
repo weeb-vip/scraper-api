@@ -13,6 +13,7 @@ import (
 	"github.com/weeb-vip/scraper-api/internal/db"
 	anime2 "github.com/weeb-vip/scraper-api/internal/db/repositories/anime"
 	anime3 "github.com/weeb-vip/scraper-api/internal/db/repositories/anime_episode"
+	taxonomy_repo "github.com/weeb-vip/scraper-api/internal/db/repositories/taxonomy"
 	"github.com/weeb-vip/scraper-api/internal/db/repositories/thetvdblink"
 	"github.com/weeb-vip/scraper-api/internal/directives"
 	"github.com/weeb-vip/scraper-api/internal/eventbus"
@@ -20,6 +21,7 @@ import (
 	"github.com/weeb-vip/scraper-api/internal/services/anime"
 	"github.com/weeb-vip/scraper-api/internal/services/episodes"
 	"github.com/weeb-vip/scraper-api/internal/services/link_service"
+	"github.com/weeb-vip/scraper-api/internal/services/taxonomy"
 	"github.com/weeb-vip/scraper-api/internal/services/thetvdb_api"
 	"github.com/weeb-vip/scraper-api/internal/services/thetvdb_service"
 	"go.uber.org/zap"
@@ -59,6 +61,7 @@ func BuildRootHandler(conf config.Config) http.Handler {
 		AnimeEpisodeService: animeEpisodeService,
 		TheTVDBService:      theTVDBService,
 		LinkService:         linkService,
+		TaxonomyService:     taxonomy.NewTaxonomyService(taxonomy_repo.NewTaxonomyRepository(database)),
 	}
 
 	cfg := generated.Config{Resolvers: resolvers, Directives: directives.GetDirectives()}

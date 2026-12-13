@@ -103,6 +103,10 @@ The GraphQL schema includes `@Authenticated` directives on protected endpoints. 
 
 `@hasRole(role: "admin")` on a field restricts it to users whose gateway-set `x-user-roles` header carries that role (UNAUTHORIZED without a user, FORBIDDEN without the role); implemented in `internal/directives/hasrole.go`.
 
+## Tag review
+
+`graph/taxonomy.graphqls` is the admin's tag review (taxonomyTags, unmappedTags, mapSourceTag, ...), layered repository (`internal/db/repositories/taxonomy`, raw SQL) → service (`internal/services/taxonomy`, validation) → resolver (`internal/resolvers/taxonomy.go`). The tables (tag, tag_alias, unmapped_tag, media_tag, media_source_tag) and the `retag_source_key` / `retag_all` functions belong to anime-scraper-go and live in the same anime database this service connects to. Every alias write upserts tag_alias (created_by = x-user-id), deletes the unmapped_tag row and calls `retag_source_key` in one transaction. The repository's integration tests run when `TAXONOMY_TEST_DSN` points at a scratch Postgres; they create stub retag functions from `testdata/schema.sql`.
+
 ## Database Schema
 
 Key entities:
