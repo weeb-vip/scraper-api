@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_jobs"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // stubService is a ScrapeJobServiceImpl that returns canned results.
@@ -179,6 +181,26 @@ func TestPreviewStartsNothing(t *testing.T) {
 	assert.JSONEq(t, `{"runs":[{"source":"anilist","kind":"","summary":"Anime · Winter 2027 · AniList","command":["anime-scraper","sync"],"exclusive":false}]}`, rec.Body.String())
 	rec = do(t, Router(&stubService{triggerErr: scrape_jobs.ErrInvalidTrigger}, nil), "POST", "/requests/preview", `{}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestRequestPartialStartNamesTheSource(t *testing.T) {
+	start := &scrape_jobs.StartError{Request: "req-1", Source: "AniList", Deleted: 1, Err: io.ErrUnexpectedEOF}
+	rec := do(t, Router(&stubService{triggerErr: start}, nil), "POST", "/requests", `{}`)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	var body struct {
+		Error  string
+		Source string
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, "AniList", body.Source)
+	assert.Contains(t, body.Error, "could not start the AniList run of request req-1")
+	assert.Contains(t, body.Error, "were removed, so nothing is running")
+
+	clash := &scrape_jobs.StartError{Request: "req-1", Source: "MangaDex",
+		Err: apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, "scrape-mangadex-1")}
+	rec = do(t, Router(&stubService{triggerErr: clash}, nil), "POST", "/requests", `{}`)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"source":"MangaDex"`)
 }
 
 func TestRequestErrors(t *testing.T) {

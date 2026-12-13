@@ -376,3 +376,19 @@ func TestSourcesCatalog(t *testing.T) {
 	assert.NotContains(t, string(b), `"title"`, "funcs are not served")
 	assert.True(t, slices.ContainsFunc(cat.Sources, func(s Source) bool { return s.ID == "mal" && s.Exclusive }))
 }
+
+func TestOptionErrorsAreDeterministic(t *testing.T) {
+	req := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog}, Sources: []SourceSelection{{ID: "anilist",
+		Options: opts("zeta", 1, "alpha", 1, "dryRun", "no", "limit", -1)}}}
+	for range 50 {
+		_, err := testCatalogue().PlanRequest(req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "At most", "registry order: limit comes before dryRun")
+	}
+	req.Sources[0].Options = opts("zeta", 1, "alpha", 1, "limit", 5)
+	for range 50 {
+		_, err := testCatalogue().PlanRequest(req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `AniList has no option "alpha"`, "then unknown keys, sorted")
+	}
+}

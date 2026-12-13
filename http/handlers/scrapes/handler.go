@@ -24,6 +24,7 @@ import (
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_jobs"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_progress"
 	"go.uber.org/zap"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const (
@@ -404,7 +405,18 @@ func triggeredBy(r *http.Request) string {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var start *scrape_jobs.StartError
 	switch {
+	case errors.As(err, &start):
+		// A request that failed part way: say which source, and that the
+		// runs it had started were removed. A name clash or a stale read
+		// is a conflict the panel can retry; anything else is ours.
+		status := http.StatusInternalServerError
+		if apierrors.IsAlreadyExists(start.Err) || apierrors.IsConflict(start.Err) {
+			status = http.StatusConflict
+		}
+		logger.FromCtx(r.Context()).Error("scrape request failed part way", zap.Error(err))
+		writeJSON(w, status, map[string]any{"error": start.Error(), "source": start.Source, "kept": start.Kept})
 	case errors.Is(err, scrape_jobs.ErrInvalidTrigger):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, scrape_jobs.ErrBusy):

@@ -424,12 +424,21 @@ func sourceLabels(ids []string) []string {
 // request can never carry a setting that silently does nothing.
 func checkOptions(src Source, media Media, scope TitleScope, given map[string]json.RawMessage) (OptionValues, error) {
 	out := OptionValues{}
-	for id, raw := range given {
-		i := slices.IndexFunc(src.Options, func(o Option) bool { return o.ID == id })
-		if i < 0 {
-			return nil, invalid("%s has no option %q", src.Label, id)
+	// Registry order, then whatever is left over, sorted: the same request
+	// always fails on the same option.
+	for _, opt := range src.Options {
+		raw, ok := given[opt.ID]
+		if !ok {
+			if opt.appliesTo(media, scope) {
+				switch d := opt.Default.(type) {
+				case []string:
+					out[opt.ID] = append([]string{}, d...)
+				default:
+					out[opt.ID] = d
+				}
+			}
+			continue
 		}
-		opt := src.Options[i]
 		if !opt.appliesTo(media, scope) {
 			return nil, invalid("%s: %s does not apply here", src.Label, opt.Label)
 		}
@@ -437,17 +446,17 @@ func checkOptions(src Source, media Media, scope TitleScope, given map[string]js
 		if err != nil {
 			return nil, invalid("%s: %s: %s", src.Label, opt.Label, err)
 		}
-		out[id] = v
+		out[opt.ID] = v
 	}
-	for _, opt := range src.Options {
-		if _, ok := out[opt.ID]; !ok && opt.appliesTo(media, scope) {
-			switch d := opt.Default.(type) {
-			case []string:
-				out[opt.ID] = append([]string{}, d...)
-			default:
-				out[opt.ID] = d
-			}
+	var unknown []string
+	for id := range given {
+		if !slices.ContainsFunc(src.Options, func(o Option) bool { return o.ID == id }) {
+			unknown = append(unknown, id)
 		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return nil, invalid("%s has no option %q", src.Label, unknown[0])
 	}
 	return out, nil
 }

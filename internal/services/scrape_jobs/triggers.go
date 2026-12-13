@@ -198,6 +198,9 @@ type Catalogue struct {
 	ScraperCronJob string
 	// TVDBCronJob is the TheTVDB sync, which the TheTVDB source runs.
 	TVDBCronJob string
+	// AniListCronJob is the scheduled AniList sync: an AniList run waits for
+	// its Jobs, and running it as-is waits for AniList runs.
+	AniListCronJob string
 	// RunnableCronJobs may be started as-is with KindCronJob.
 	RunnableCronJobs []string
 	// ScraperCronJobs are the CronJobs that crawl MAL, for the one-at-a-time rule.

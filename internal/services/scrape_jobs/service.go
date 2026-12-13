@@ -239,27 +239,69 @@ func (s *ScrapeJobService) Request(ctx context.Context, req ScrapeRequest, trigg
 		job.Labels[labelRequest] = id
 		job.Spec.Template.Labels[labelRequest] = id
 	}
+	// Once, after all the planning, right before the creates: the window
+	// for two requests to both see nothing running is one List call wide.
 	if !req.Force {
-		for _, plan := range plans {
-			if err := s.checkNotBusy(ctx, plan); err != nil {
-				return nil, err
-			}
+		if err := s.checkAllNotBusy(ctx, plans); err != nil {
+			return nil, err
 		}
 	}
 
 	result := &RequestResult{ID: id, Runs: make([]Run, 0, len(jobs))}
-	for _, job := range jobs {
+	for i, job := range jobs {
 		created, err := s.client.BatchV1().Jobs(s.namespace).Create(ctx, job, metav1.CreateOptions{})
 		if err != nil {
-			started := make([]string, len(result.Runs))
-			for i, r := range result.Runs {
-				started[i] = r.Name
-			}
-			return nil, fmt.Errorf("creating Job (request %s, already started: %s): %w", id, strings.Join(started, ", "), err)
+			return nil, s.undoStart(ctx, id, plans[i], result.Runs, err)
 		}
 		result.Runs = append(result.Runs, s.toRun(*created, nil))
 	}
 	return result, nil
+}
+
+// StartError is a request that failed while creating its Jobs: Source's
+// could not be created. The runs created before it were deleted (Kept
+// names any that could not be).
+type StartError struct {
+	Request string
+	Source  string
+	Kept    []string
+	Deleted int
+	Err     error
+}
+
+func (e *StartError) Error() string {
+	msg := fmt.Sprintf("could not start the %s run of request %s: %v", e.Source, e.Request, e.Err)
+	switch {
+	case len(e.Kept) > 0:
+		msg += fmt.Sprintf("; these runs it had started could not be removed: %s", strings.Join(e.Kept, ", "))
+	case e.Deleted > 0:
+		msg += fmt.Sprintf("; the %d run(s) it had started were removed, so nothing is running", e.Deleted)
+	}
+	return msg
+}
+
+func (e *StartError) Unwrap() error { return e.Err }
+
+// undoStart deletes the Jobs a request created before one failed, best
+// effort, so a request starts all its runs or none.
+func (s *ScrapeJobService) undoStart(ctx context.Context, id string, failed JobPlan, started []Run, cause error) error {
+	label := failed.Source
+	if src, ok := findSource(failed.Source); ok {
+		label = src.Label
+	}
+	e := &StartError{Request: id, Source: label, Err: cause}
+	// Deleted even if the caller has gone away.
+	ctx = context.WithoutCancel(ctx)
+	background := metav1.DeletePropagationBackground
+	for _, run := range started {
+		err := s.client.BatchV1().Jobs(s.namespace).Delete(ctx, run.Name, metav1.DeleteOptions{PropagationPolicy: &background})
+		if err != nil && !apierrors.IsNotFound(err) {
+			e.Kept = append(e.Kept, run.Name)
+			continue
+		}
+		e.Deleted++
+	}
+	return e
 }
 
 // PlannedRun is one run a scrape request would start.
@@ -452,55 +494,80 @@ var apiSyncs = map[Kind]string{
 	KindMangaUpdates: "MangaUpdates",
 }
 
+// syncCronJob is the CronJob that runs kind's sync on a schedule, if any.
+func (c Catalogue) syncCronJob(kind Kind) string {
+	switch kind {
+	case KindTVDB:
+		return c.TVDBCronJob
+	case KindAniList:
+		return c.AniListCronJob
+	}
+	return ""
+}
+
+// apiSync is the API sync a plan runs: its own kind, or, for a CronJob run
+// as-is, the sync that CronJob runs on a schedule.
+func (c Catalogue) apiSync(plan JobPlan) (Kind, bool) {
+	if _, ok := apiSyncs[plan.Kind]; ok {
+		return plan.Kind, true
+	}
+	if plan.Kind == KindCronJob {
+		for k := range apiSyncs {
+			if cron := c.syncCronJob(k); cron != "" && cron == plan.BaseCronJob {
+				return k, true
+			}
+		}
+	}
+	return "", false
+}
+
+// isSyncJob is true for a Job that runs kind's sync: a run of that kind,
+// or a Job of the sync's own CronJob, scheduled or started as-is.
+func (s *ScrapeJobService) isSyncJob(kind Kind, job batchv1.Job) bool {
+	if job.Labels[labelRun] == "true" && Kind(job.Labels[labelKind]) == kind {
+		return true
+	}
+	cron := s.catalogue.syncCronJob(kind)
+	return cron != "" && (job.Labels[labelBase] == cron || owningCronJob(job) == cron)
+}
+
 // checkNotBusy refuses a second MAL scrape, and a second sync from the same
 // API: two syncs would each spend the whole of that API's request budget
 // (MangaDex bans IPs that keep going through 429s).
 func (s *ScrapeJobService) checkNotBusy(ctx context.Context, plan JobPlan) error {
-	if plan.Scraper {
-		active, err := s.activeJob(ctx, s.isScraperJob)
-		if err != nil {
-			return err
+	return s.checkAllNotBusy(ctx, []JobPlan{plan})
+}
+
+// checkAllNotBusy is checkNotBusy for several plans, from one Job list.
+func (s *ScrapeJobService) checkAllNotBusy(ctx context.Context, plans []JobPlan) error {
+	type rule struct {
+		what  string
+		match func(batchv1.Job) bool
+	}
+	var rules []rule
+	for _, plan := range plans {
+		if plan.Scraper {
+			rules = append(rules, rule{"", s.isScraperJob})
+		} else if kind, ok := s.catalogue.apiSync(plan); ok {
+			rules = append(rules, rule{apiSyncs[kind] + " sync ", func(job batchv1.Job) bool { return s.isSyncJob(kind, job) }})
 		}
-		if active != "" {
-			return fmt.Errorf("%w: %s", ErrBusy, active)
-		}
+	}
+	if len(rules) == 0 {
 		return nil
 	}
-	if name, ok := apiSyncs[plan.Kind]; ok {
-		// A sync with a CronJob of its own (TheTVDB) also waits for that
-		// CronJob's runs, scheduled or started as-is.
-		own := plan.BaseCronJob != s.catalogue.ScraperCronJob
-		active, err := s.activeJob(ctx, func(job batchv1.Job) bool {
-			if job.Labels[labelRun] == "true" && Kind(job.Labels[labelKind]) == plan.Kind {
-				return true
+	jobs, err := s.client.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("listing Jobs: %w", err)
+	}
+	for _, r := range rules {
+		for _, job := range jobs.Items {
+			if finished, _ := jobFinished(job); finished || !r.match(job) {
+				continue
 			}
-			return own && (job.Labels[labelBase] == plan.BaseCronJob || owningCronJob(job) == plan.BaseCronJob)
-		})
-		if err != nil {
-			return err
-		}
-		if active != "" {
-			return fmt.Errorf("%w: %s sync %s", ErrBusy, name, active)
+			return fmt.Errorf("%w: %s%s", ErrBusy, r.what, job.Name)
 		}
 	}
 	return nil
-}
-
-// activeJob returns the name of an unfinished Job that match picks, or "".
-func (s *ScrapeJobService) activeJob(ctx context.Context, match func(batchv1.Job) bool) (string, error) {
-	jobs, err := s.client.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return "", fmt.Errorf("listing Jobs: %w", err)
-	}
-	for _, job := range jobs.Items {
-		if !match(job) {
-			continue
-		}
-		if finished, _ := jobFinished(job); !finished {
-			return job.Name, nil
-		}
-	}
-	return "", nil
 }
 
 func (s *ScrapeJobService) isScraperJob(job batchv1.Job) bool {

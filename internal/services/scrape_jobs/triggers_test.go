@@ -14,7 +14,8 @@ func testCatalogue() Catalogue {
 	return Catalogue{
 		ScraperCronJob:   "anime-scraper",
 		TVDBCronJob:      "tvdb-sync",
-		RunnableCronJobs: []string{"anime-scraper", "anime-scraper-yearly", "tvdb-sync"},
+		AniListCronJob:   "anime-scraper-anilist-sync",
+		RunnableCronJobs: []string{"anime-scraper", "anime-scraper-yearly", "tvdb-sync", "anime-scraper-anilist-sync"},
 		ScraperCronJobs:  []string{"anime-scraper", "anime-scraper-yearly"},
 		Now:              func() time.Time { return time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC) },
 	}

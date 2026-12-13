@@ -100,6 +100,11 @@ the same entries, so the admin panel's form needs no change for a new
 source, and a request the form would not offer gets `400` with the
 registry's reason. MyAnimeList runs keep the one-MAL-scrape-at-a-time rule;
 an API sync (AniList, TheTVDB, MangaDex, MangaUpdates) waits only for
-another run of the same source. A request starts all its runs or none.
-`SCRAPE_TVDB_CRONJOB` (default `tvdb-sync`) is the CronJob the TheTVDB
-source runs, with `--derive-all` when asked.
+another run of the same source, including a Job of that source's own
+CronJob (`SCRAPE_TVDB_CRONJOB`, default `tvdb-sync`, which the TheTVDB
+source runs with `--derive-all` when asked; `SCRAPE_ANILIST_CRONJOB`,
+default `anime-scraper-anilist-sync`). Running one of those CronJobs as-is
+waits for that source's runs the same way. A request starts all its runs or
+none: busy checks are made once, after planning, right before the Jobs are
+created, and if a create fails the Jobs already created are deleted and the
+answer (`500`, or `409` for a name clash) names the source that failed.
