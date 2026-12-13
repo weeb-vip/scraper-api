@@ -1,0 +1,126 @@
+# Tag review: the canonical tag list, the aliases that map each source's tags
+# onto it, and the queue of source tags no alias covers yet. The tables live
+# in the anime database (anime-scraper-go migration
+# 1797177600000_catalog_taxonomy_and_sources). Admin only.
+
+"A canonical tag. category is one of genre, theme, demographic, setting, content, format."
+type TaxonomyTag {
+    id: ID!
+    "Lowercase kebab-case, e.g. slice-of-life"
+    slug: String!
+    name: String!
+    category: String!
+    description: String
+    isAdult: Boolean!
+    parentSlug: String
+    "Source tags mapped to this one"
+    aliasCount: Int!
+    "Titles (anime and manga) carrying this tag"
+    titleCount: Int!
+    createdAt: Time!
+    updatedAt: Time!
+    "The source tags mapped to this one"
+    aliases: [TagAlias!]! @goField(forceResolver: true)
+}
+
+"A source's tag mapped to a canonical tag, or ignored."
+type TagAlias {
+    source: String!
+    sourceKey: String!
+    "The canonical tag; null when ignored"
+    tagSlug: String
+    ignored: Boolean!
+    "\"seed\" for the starting list, otherwise the admin who mapped it"
+    createdBy: String!
+    "Titles the source gives this tag"
+    titleCount: Int!
+    createdAt: Time!
+    updatedAt: Time!
+}
+
+type TagPage {
+    items: [TaxonomyTag!]!
+    total: Int!
+    page: Int!
+    perPage: Int!
+}
+
+"A title that carries a source tag, to show what the tag means."
+type TagExampleMedia {
+    id: ID!
+    "anime or work (manga, light novels...)"
+    kind: String!
+    "Null when the title is gone"
+    title: String
+}
+
+"A source tag no alias covers yet: the review queue."
+type UnmappedTag {
+    source: String!
+    sourceKey: String!
+    name: String!
+    firstSeen: Time!
+    lastSeen: Time!
+    seenCount: Int!
+    example: TagExampleMedia
+}
+
+type UnmappedTagPage {
+    items: [UnmappedTag!]!
+    total: Int!
+    page: Int!
+    perPage: Int!
+}
+
+"What an alias change did."
+type TagAliasChange {
+    source: String!
+    sourceKey: String!
+    "The tag it now maps to; null when ignored"
+    tag: TaxonomyTag
+    ignored: Boolean!
+    "Titles whose tags were re-derived"
+    retaggedTitles: Int!
+}
+
+input CreateTagInput {
+    slug: String!
+    name: String!
+    category: String!
+    isAdult: Boolean
+    parentSlug: String
+    description: String
+}
+
+"Fields left out are unchanged; parentSlug or description set to null clears it."
+input UpdateTagInput {
+    name: String
+    category: String
+    isAdult: Boolean
+    parentSlug: String @goField(omittable: true)
+    description: String @goField(omittable: true)
+}
+
+extend type Query {
+    "Canonical tags, by category then name. page starts at 1."
+    taxonomyTags(search: String, category: String, page: Int, perPage: Int): TagPage! @hasRole(role: "admin")
+    "One tag with its aliases; null when there is none"
+    taxonomyTag(slug: String!): TaxonomyTag @hasRole(role: "admin")
+    "The review queue, most seen first. page starts at 1."
+    unmappedTags(source: String, search: String, page: Int, perPage: Int): UnmappedTagPage! @hasRole(role: "admin")
+    "Sources with tags in the review queue"
+    unmappedTagSources: [String!]! @hasRole(role: "admin")
+}
+
+extend type Mutation {
+    "Map a source tag to an existing tag and retag the titles that carry it"
+    mapSourceTag(source: String!, sourceKey: String!, tagSlug: String!): TagAliasChange! @hasRole(role: "admin")
+    "Create a tag and map the source tag to it"
+    createTagFromSource(source: String!, sourceKey: String!, input: CreateTagInput!): TagAliasChange! @hasRole(role: "admin")
+    "Ignore a source tag: it maps to nothing and leaves the queue"
+    ignoreSourceTag(source: String!, sourceKey: String!, note: String): TagAliasChange! @hasRole(role: "admin")
+    "Change a tag"
+    updateTag(slug: String!, input: UpdateTagInput!): TaxonomyTag! @hasRole(role: "admin")
+    "Point an existing alias at another tag, or ignore it: give exactly one of tagSlug and ignore: true"
+    remapAlias(source: String!, sourceKey: String!, tagSlug: String, ignore: Boolean, note: String): TagAliasChange! @hasRole(role: "admin")
+}

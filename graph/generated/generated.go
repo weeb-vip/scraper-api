@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/introspection"
@@ -41,6 +42,7 @@ type ResolverRoot interface {
 	Entity() EntityResolver
 	Mutation() MutationResolver
 	Query() QueryResolver
+	TaxonomyTag() TaxonomyTagResolver
 }
 
 type DirectiveRoot struct {
@@ -68,7 +70,12 @@ type ComplexityRoot struct {
 	}
 
 	Mutation struct {
-		SaveLink func(childComplexity int, input *model.SaveLinkInput) int
+		CreateTagFromSource func(childComplexity int, source string, sourceKey string, input model.CreateTagInput) int
+		IgnoreSourceTag     func(childComplexity int, source string, sourceKey string, note *string) int
+		MapSourceTag        func(childComplexity int, source string, sourceKey string, tagSlug string) int
+		RemapAlias          func(childComplexity int, source string, sourceKey string, tagSlug *string, ignore *bool, note *string) int
+		SaveLink            func(childComplexity int, input *model.SaveLinkInput) int
+		UpdateTag           func(childComplexity int, slug string, input model.UpdateTagInput) int
 	}
 
 	Query struct {
@@ -77,12 +84,63 @@ type ComplexityRoot struct {
 		SearchTheTvdb          func(childComplexity int, input *model.TheTVDBSearchInput) int
 		SyncIDs                func(childComplexity int) int
 		SyncLink               func(childComplexity int, linkID string) int
+		TaxonomyTag            func(childComplexity int, slug string) int
+		TaxonomyTags           func(childComplexity int, search *string, category *string, page *int, perPage *int) int
+		UnmappedTagSources     func(childComplexity int) int
+		UnmappedTags           func(childComplexity int, source *string, search *string, page *int, perPage *int) int
 		__resolve__service     func(childComplexity int) int
 		__resolve_entities     func(childComplexity int, representations []map[string]interface{}) int
 	}
 
 	ScraperAPI struct {
 		Version func(childComplexity int) int
+	}
+
+	TagAlias struct {
+		CreatedAt  func(childComplexity int) int
+		CreatedBy  func(childComplexity int) int
+		Ignored    func(childComplexity int) int
+		Source     func(childComplexity int) int
+		SourceKey  func(childComplexity int) int
+		TagSlug    func(childComplexity int) int
+		TitleCount func(childComplexity int) int
+		UpdatedAt  func(childComplexity int) int
+	}
+
+	TagAliasChange struct {
+		Ignored        func(childComplexity int) int
+		RetaggedTitles func(childComplexity int) int
+		Source         func(childComplexity int) int
+		SourceKey      func(childComplexity int) int
+		Tag            func(childComplexity int) int
+	}
+
+	TagExampleMedia struct {
+		ID    func(childComplexity int) int
+		Kind  func(childComplexity int) int
+		Title func(childComplexity int) int
+	}
+
+	TagPage struct {
+		Items   func(childComplexity int) int
+		Page    func(childComplexity int) int
+		PerPage func(childComplexity int) int
+		Total   func(childComplexity int) int
+	}
+
+	TaxonomyTag struct {
+		AliasCount  func(childComplexity int) int
+		Aliases     func(childComplexity int) int
+		Category    func(childComplexity int) int
+		CreatedAt   func(childComplexity int) int
+		Description func(childComplexity int) int
+		ID          func(childComplexity int) int
+		IsAdult     func(childComplexity int) int
+		Name        func(childComplexity int) int
+		ParentSlug  func(childComplexity int) int
+		Slug        func(childComplexity int) int
+		TitleCount  func(childComplexity int) int
+		UpdatedAt   func(childComplexity int) int
 	}
 
 	TheTVDBAnime struct {
@@ -112,6 +170,23 @@ type ComplexityRoot struct {
 		Value func(childComplexity int) int
 	}
 
+	UnmappedTag struct {
+		Example   func(childComplexity int) int
+		FirstSeen func(childComplexity int) int
+		LastSeen  func(childComplexity int) int
+		Name      func(childComplexity int) int
+		SeenCount func(childComplexity int) int
+		Source    func(childComplexity int) int
+		SourceKey func(childComplexity int) int
+	}
+
+	UnmappedTagPage struct {
+		Items   func(childComplexity int) int
+		Page    func(childComplexity int) int
+		PerPage func(childComplexity int) int
+		Total   func(childComplexity int) int
+	}
+
 	_Service struct {
 		SDL func(childComplexity int) int
 	}
@@ -125,6 +200,11 @@ type EntityResolver interface {
 }
 type MutationResolver interface {
 	SaveLink(ctx context.Context, input *model.SaveLinkInput) (*model.Link, error)
+	MapSourceTag(ctx context.Context, source string, sourceKey string, tagSlug string) (*model.TagAliasChange, error)
+	CreateTagFromSource(ctx context.Context, source string, sourceKey string, input model.CreateTagInput) (*model.TagAliasChange, error)
+	IgnoreSourceTag(ctx context.Context, source string, sourceKey string, note *string) (*model.TagAliasChange, error)
+	UpdateTag(ctx context.Context, slug string, input model.UpdateTagInput) (*model.TaxonomyTag, error)
+	RemapAlias(ctx context.Context, source string, sourceKey string, tagSlug *string, ignore *bool, note *string) (*model.TagAliasChange, error)
 }
 type QueryResolver interface {
 	SearchTheTvdb(ctx context.Context, input *model.TheTVDBSearchInput) ([]*model.TheTVDBAnime, error)
@@ -132,6 +212,13 @@ type QueryResolver interface {
 	GetEpisodesFromTheTvdb(ctx context.Context, thetvdbID string) ([]*model.TheTVDBEpisode, error)
 	SyncLink(ctx context.Context, linkID string) (bool, error)
 	SyncIDs(ctx context.Context) (bool, error)
+	TaxonomyTags(ctx context.Context, search *string, category *string, page *int, perPage *int) (*model.TagPage, error)
+	TaxonomyTag(ctx context.Context, slug string) (*model.TaxonomyTag, error)
+	UnmappedTags(ctx context.Context, source *string, search *string, page *int, perPage *int) (*model.UnmappedTagPage, error)
+	UnmappedTagSources(ctx context.Context) ([]string, error)
+}
+type TaxonomyTagResolver interface {
+	Aliases(ctx context.Context, obj *model.TaxonomyTag) ([]*model.TagAlias, error)
 }
 
 type executableSchema struct {
@@ -210,6 +297,54 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.Link.ThetvdbID(childComplexity), true
 
+	case "Mutation.createTagFromSource":
+		if e.complexity.Mutation.CreateTagFromSource == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_createTagFromSource_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Mutation.CreateTagFromSource(childComplexity, args["source"].(string), args["sourceKey"].(string), args["input"].(model.CreateTagInput)), true
+
+	case "Mutation.ignoreSourceTag":
+		if e.complexity.Mutation.IgnoreSourceTag == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_ignoreSourceTag_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Mutation.IgnoreSourceTag(childComplexity, args["source"].(string), args["sourceKey"].(string), args["note"].(*string)), true
+
+	case "Mutation.mapSourceTag":
+		if e.complexity.Mutation.MapSourceTag == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_mapSourceTag_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Mutation.MapSourceTag(childComplexity, args["source"].(string), args["sourceKey"].(string), args["tagSlug"].(string)), true
+
+	case "Mutation.remapAlias":
+		if e.complexity.Mutation.RemapAlias == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_remapAlias_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Mutation.RemapAlias(childComplexity, args["source"].(string), args["sourceKey"].(string), args["tagSlug"].(*string), args["ignore"].(*bool), args["note"].(*string)), true
+
 	case "Mutation.saveLink":
 		if e.complexity.Mutation.SaveLink == nil {
 			break
@@ -221,6 +356,18 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.Mutation.SaveLink(childComplexity, args["input"].(*model.SaveLinkInput)), true
+
+	case "Mutation.updateTag":
+		if e.complexity.Mutation.UpdateTag == nil {
+			break
+		}
+
+		args, err := ec.field_Mutation_updateTag_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Mutation.UpdateTag(childComplexity, args["slug"].(string), args["input"].(model.UpdateTagInput)), true
 
 	case "Query.getEpisodesFromTheTVDB":
 		if e.complexity.Query.GetEpisodesFromTheTvdb == nil {
@@ -272,6 +419,49 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.Query.SyncLink(childComplexity, args["linkID"].(string)), true
 
+	case "Query.taxonomyTag":
+		if e.complexity.Query.TaxonomyTag == nil {
+			break
+		}
+
+		args, err := ec.field_Query_taxonomyTag_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.TaxonomyTag(childComplexity, args["slug"].(string)), true
+
+	case "Query.taxonomyTags":
+		if e.complexity.Query.TaxonomyTags == nil {
+			break
+		}
+
+		args, err := ec.field_Query_taxonomyTags_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.TaxonomyTags(childComplexity, args["search"].(*string), args["category"].(*string), args["page"].(*int), args["perPage"].(*int)), true
+
+	case "Query.unmappedTagSources":
+		if e.complexity.Query.UnmappedTagSources == nil {
+			break
+		}
+
+		return e.complexity.Query.UnmappedTagSources(childComplexity), true
+
+	case "Query.unmappedTags":
+		if e.complexity.Query.UnmappedTags == nil {
+			break
+		}
+
+		args, err := ec.field_Query_unmappedTags_args(context.TODO(), rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.complexity.Query.UnmappedTags(childComplexity, args["source"].(*string), args["search"].(*string), args["page"].(*int), args["perPage"].(*int)), true
+
 	case "Query._service":
 		if e.complexity.Query.__resolve__service == nil {
 			break
@@ -297,6 +487,230 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 		}
 
 		return e.complexity.ScraperAPI.Version(childComplexity), true
+
+	case "TagAlias.createdAt":
+		if e.complexity.TagAlias.CreatedAt == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.CreatedAt(childComplexity), true
+
+	case "TagAlias.createdBy":
+		if e.complexity.TagAlias.CreatedBy == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.CreatedBy(childComplexity), true
+
+	case "TagAlias.ignored":
+		if e.complexity.TagAlias.Ignored == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.Ignored(childComplexity), true
+
+	case "TagAlias.source":
+		if e.complexity.TagAlias.Source == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.Source(childComplexity), true
+
+	case "TagAlias.sourceKey":
+		if e.complexity.TagAlias.SourceKey == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.SourceKey(childComplexity), true
+
+	case "TagAlias.tagSlug":
+		if e.complexity.TagAlias.TagSlug == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.TagSlug(childComplexity), true
+
+	case "TagAlias.titleCount":
+		if e.complexity.TagAlias.TitleCount == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.TitleCount(childComplexity), true
+
+	case "TagAlias.updatedAt":
+		if e.complexity.TagAlias.UpdatedAt == nil {
+			break
+		}
+
+		return e.complexity.TagAlias.UpdatedAt(childComplexity), true
+
+	case "TagAliasChange.ignored":
+		if e.complexity.TagAliasChange.Ignored == nil {
+			break
+		}
+
+		return e.complexity.TagAliasChange.Ignored(childComplexity), true
+
+	case "TagAliasChange.retaggedTitles":
+		if e.complexity.TagAliasChange.RetaggedTitles == nil {
+			break
+		}
+
+		return e.complexity.TagAliasChange.RetaggedTitles(childComplexity), true
+
+	case "TagAliasChange.source":
+		if e.complexity.TagAliasChange.Source == nil {
+			break
+		}
+
+		return e.complexity.TagAliasChange.Source(childComplexity), true
+
+	case "TagAliasChange.sourceKey":
+		if e.complexity.TagAliasChange.SourceKey == nil {
+			break
+		}
+
+		return e.complexity.TagAliasChange.SourceKey(childComplexity), true
+
+	case "TagAliasChange.tag":
+		if e.complexity.TagAliasChange.Tag == nil {
+			break
+		}
+
+		return e.complexity.TagAliasChange.Tag(childComplexity), true
+
+	case "TagExampleMedia.id":
+		if e.complexity.TagExampleMedia.ID == nil {
+			break
+		}
+
+		return e.complexity.TagExampleMedia.ID(childComplexity), true
+
+	case "TagExampleMedia.kind":
+		if e.complexity.TagExampleMedia.Kind == nil {
+			break
+		}
+
+		return e.complexity.TagExampleMedia.Kind(childComplexity), true
+
+	case "TagExampleMedia.title":
+		if e.complexity.TagExampleMedia.Title == nil {
+			break
+		}
+
+		return e.complexity.TagExampleMedia.Title(childComplexity), true
+
+	case "TagPage.items":
+		if e.complexity.TagPage.Items == nil {
+			break
+		}
+
+		return e.complexity.TagPage.Items(childComplexity), true
+
+	case "TagPage.page":
+		if e.complexity.TagPage.Page == nil {
+			break
+		}
+
+		return e.complexity.TagPage.Page(childComplexity), true
+
+	case "TagPage.perPage":
+		if e.complexity.TagPage.PerPage == nil {
+			break
+		}
+
+		return e.complexity.TagPage.PerPage(childComplexity), true
+
+	case "TagPage.total":
+		if e.complexity.TagPage.Total == nil {
+			break
+		}
+
+		return e.complexity.TagPage.Total(childComplexity), true
+
+	case "TaxonomyTag.aliasCount":
+		if e.complexity.TaxonomyTag.AliasCount == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.AliasCount(childComplexity), true
+
+	case "TaxonomyTag.aliases":
+		if e.complexity.TaxonomyTag.Aliases == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.Aliases(childComplexity), true
+
+	case "TaxonomyTag.category":
+		if e.complexity.TaxonomyTag.Category == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.Category(childComplexity), true
+
+	case "TaxonomyTag.createdAt":
+		if e.complexity.TaxonomyTag.CreatedAt == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.CreatedAt(childComplexity), true
+
+	case "TaxonomyTag.description":
+		if e.complexity.TaxonomyTag.Description == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.Description(childComplexity), true
+
+	case "TaxonomyTag.id":
+		if e.complexity.TaxonomyTag.ID == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.ID(childComplexity), true
+
+	case "TaxonomyTag.isAdult":
+		if e.complexity.TaxonomyTag.IsAdult == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.IsAdult(childComplexity), true
+
+	case "TaxonomyTag.name":
+		if e.complexity.TaxonomyTag.Name == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.Name(childComplexity), true
+
+	case "TaxonomyTag.parentSlug":
+		if e.complexity.TaxonomyTag.ParentSlug == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.ParentSlug(childComplexity), true
+
+	case "TaxonomyTag.slug":
+		if e.complexity.TaxonomyTag.Slug == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.Slug(childComplexity), true
+
+	case "TaxonomyTag.titleCount":
+		if e.complexity.TaxonomyTag.TitleCount == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.TitleCount(childComplexity), true
+
+	case "TaxonomyTag.updatedAt":
+		if e.complexity.TaxonomyTag.UpdatedAt == nil {
+			break
+		}
+
+		return e.complexity.TaxonomyTag.UpdatedAt(childComplexity), true
 
 	case "TheTVDBAnime.genres":
 		if e.complexity.TheTVDBAnime.Genres == nil {
@@ -424,6 +838,83 @@ func (e *executableSchema) Complexity(typeName, field string, childComplexity in
 
 		return e.complexity.TranslationTuple.Value(childComplexity), true
 
+	case "UnmappedTag.example":
+		if e.complexity.UnmappedTag.Example == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.Example(childComplexity), true
+
+	case "UnmappedTag.firstSeen":
+		if e.complexity.UnmappedTag.FirstSeen == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.FirstSeen(childComplexity), true
+
+	case "UnmappedTag.lastSeen":
+		if e.complexity.UnmappedTag.LastSeen == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.LastSeen(childComplexity), true
+
+	case "UnmappedTag.name":
+		if e.complexity.UnmappedTag.Name == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.Name(childComplexity), true
+
+	case "UnmappedTag.seenCount":
+		if e.complexity.UnmappedTag.SeenCount == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.SeenCount(childComplexity), true
+
+	case "UnmappedTag.source":
+		if e.complexity.UnmappedTag.Source == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.Source(childComplexity), true
+
+	case "UnmappedTag.sourceKey":
+		if e.complexity.UnmappedTag.SourceKey == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTag.SourceKey(childComplexity), true
+
+	case "UnmappedTagPage.items":
+		if e.complexity.UnmappedTagPage.Items == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTagPage.Items(childComplexity), true
+
+	case "UnmappedTagPage.page":
+		if e.complexity.UnmappedTagPage.Page == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTagPage.Page(childComplexity), true
+
+	case "UnmappedTagPage.perPage":
+		if e.complexity.UnmappedTagPage.PerPage == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTagPage.PerPage(childComplexity), true
+
+	case "UnmappedTagPage.total":
+		if e.complexity.UnmappedTagPage.Total == nil {
+			break
+		}
+
+		return e.complexity.UnmappedTagPage.Total(childComplexity), true
+
 	case "_Service.sdl":
 		if e.complexity._Service.SDL == nil {
 			break
@@ -439,8 +930,10 @@ func (e *executableSchema) Exec(ctx context.Context) graphql.ResponseHandler {
 	rc := graphql.GetOperationContext(ctx)
 	ec := executionContext{rc, e, 0, 0, make(chan graphql.DeferredResult)}
 	inputUnmarshalMap := graphql.BuildUnmarshalerMap(
+		ec.unmarshalInputCreateTagInput,
 		ec.unmarshalInputSaveLinkInput,
 		ec.unmarshalInputTheTVDBSearchInput,
+		ec.unmarshalInputUpdateTagInput,
 	)
 	first := true
 
@@ -676,6 +1169,133 @@ type TheTVDBAnime {
     "Genres"
     genres: [String!]
 }`, BuiltIn: false},
+	{Name: "../taxonomy.graphqls", Input: `# Tag review: the canonical tag list, the aliases that map each source's tags
+# onto it, and the queue of source tags no alias covers yet. The tables live
+# in the anime database (anime-scraper-go migration
+# 1797177600000_catalog_taxonomy_and_sources). Admin only.
+
+"A canonical tag. category is one of genre, theme, demographic, setting, content, format."
+type TaxonomyTag {
+    id: ID!
+    "Lowercase kebab-case, e.g. slice-of-life"
+    slug: String!
+    name: String!
+    category: String!
+    description: String
+    isAdult: Boolean!
+    parentSlug: String
+    "Source tags mapped to this one"
+    aliasCount: Int!
+    "Titles (anime and manga) carrying this tag"
+    titleCount: Int!
+    createdAt: Time!
+    updatedAt: Time!
+    "The source tags mapped to this one"
+    aliases: [TagAlias!]! @goField(forceResolver: true)
+}
+
+"A source's tag mapped to a canonical tag, or ignored."
+type TagAlias {
+    source: String!
+    sourceKey: String!
+    "The canonical tag; null when ignored"
+    tagSlug: String
+    ignored: Boolean!
+    "\"seed\" for the starting list, otherwise the admin who mapped it"
+    createdBy: String!
+    "Titles the source gives this tag"
+    titleCount: Int!
+    createdAt: Time!
+    updatedAt: Time!
+}
+
+type TagPage {
+    items: [TaxonomyTag!]!
+    total: Int!
+    page: Int!
+    perPage: Int!
+}
+
+"A title that carries a source tag, to show what the tag means."
+type TagExampleMedia {
+    id: ID!
+    "anime or work (manga, light novels...)"
+    kind: String!
+    "Null when the title is gone"
+    title: String
+}
+
+"A source tag no alias covers yet: the review queue."
+type UnmappedTag {
+    source: String!
+    sourceKey: String!
+    name: String!
+    firstSeen: Time!
+    lastSeen: Time!
+    seenCount: Int!
+    example: TagExampleMedia
+}
+
+type UnmappedTagPage {
+    items: [UnmappedTag!]!
+    total: Int!
+    page: Int!
+    perPage: Int!
+}
+
+"What an alias change did."
+type TagAliasChange {
+    source: String!
+    sourceKey: String!
+    "The tag it now maps to; null when ignored"
+    tag: TaxonomyTag
+    ignored: Boolean!
+    "Titles whose tags were re-derived"
+    retaggedTitles: Int!
+}
+
+input CreateTagInput {
+    slug: String!
+    name: String!
+    category: String!
+    isAdult: Boolean
+    parentSlug: String
+    description: String
+}
+
+"Fields left out are unchanged; parentSlug or description set to null clears it."
+input UpdateTagInput {
+    name: String
+    category: String
+    isAdult: Boolean
+    parentSlug: String @goField(omittable: true)
+    description: String @goField(omittable: true)
+}
+
+extend type Query {
+    "Canonical tags, by category then name. page starts at 1."
+    taxonomyTags(search: String, category: String, page: Int, perPage: Int): TagPage! @hasRole(role: "admin")
+    "One tag with its aliases; null when there is none"
+    taxonomyTag(slug: String!): TaxonomyTag @hasRole(role: "admin")
+    "The review queue, most seen first. page starts at 1."
+    unmappedTags(source: String, search: String, page: Int, perPage: Int): UnmappedTagPage! @hasRole(role: "admin")
+    "Sources with tags in the review queue"
+    unmappedTagSources: [String!]! @hasRole(role: "admin")
+}
+
+extend type Mutation {
+    "Map a source tag to an existing tag and retag the titles that carry it"
+    mapSourceTag(source: String!, sourceKey: String!, tagSlug: String!): TagAliasChange! @hasRole(role: "admin")
+    "Create a tag and map the source tag to it"
+    createTagFromSource(source: String!, sourceKey: String!, input: CreateTagInput!): TagAliasChange! @hasRole(role: "admin")
+    "Ignore a source tag: it maps to nothing and leaves the queue"
+    ignoreSourceTag(source: String!, sourceKey: String!, note: String): TagAliasChange! @hasRole(role: "admin")
+    "Change a tag"
+    updateTag(slug: String!, input: UpdateTagInput!): TaxonomyTag! @hasRole(role: "admin")
+    "Point an existing alias at another tag, or ignore it: give exactly one of tagSlug and ignore: true"
+    remapAlias(source: String!, sourceKey: String!, tagSlug: String, ignore: Boolean, note: String): TagAliasChange! @hasRole(role: "admin")
+}
+`, BuiltIn: false},
 	{Name: "../../federation/directives.graphql", Input: `
 	directive @key(fields: _FieldSet!) repeatable on OBJECT | INTERFACE
 	directive @requires(fields: _FieldSet!) on FIELD_DEFINITION
@@ -756,6 +1376,156 @@ func (ec *executionContext) field_Entity_findApiInfoByName_args(ctx context.Cont
 	return args, nil
 }
 
+func (ec *executionContext) field_Mutation_createTagFromSource_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["source"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("source"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["source"] = arg0
+	var arg1 string
+	if tmp, ok := rawArgs["sourceKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sourceKey"))
+		arg1, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sourceKey"] = arg1
+	var arg2 model.CreateTagInput
+	if tmp, ok := rawArgs["input"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("input"))
+		arg2, err = ec.unmarshalNCreateTagInput2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐCreateTagInput(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["input"] = arg2
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_ignoreSourceTag_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["source"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("source"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["source"] = arg0
+	var arg1 string
+	if tmp, ok := rawArgs["sourceKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sourceKey"))
+		arg1, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sourceKey"] = arg1
+	var arg2 *string
+	if tmp, ok := rawArgs["note"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("note"))
+		arg2, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["note"] = arg2
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_mapSourceTag_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["source"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("source"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["source"] = arg0
+	var arg1 string
+	if tmp, ok := rawArgs["sourceKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sourceKey"))
+		arg1, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sourceKey"] = arg1
+	var arg2 string
+	if tmp, ok := rawArgs["tagSlug"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("tagSlug"))
+		arg2, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["tagSlug"] = arg2
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_remapAlias_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["source"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("source"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["source"] = arg0
+	var arg1 string
+	if tmp, ok := rawArgs["sourceKey"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("sourceKey"))
+		arg1, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["sourceKey"] = arg1
+	var arg2 *string
+	if tmp, ok := rawArgs["tagSlug"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("tagSlug"))
+		arg2, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["tagSlug"] = arg2
+	var arg3 *bool
+	if tmp, ok := rawArgs["ignore"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("ignore"))
+		arg3, err = ec.unmarshalOBoolean2ᚖbool(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["ignore"] = arg3
+	var arg4 *string
+	if tmp, ok := rawArgs["note"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("note"))
+		arg4, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["note"] = arg4
+	return args, nil
+}
+
 func (ec *executionContext) field_Mutation_saveLink_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
 	var err error
 	args := map[string]interface{}{}
@@ -768,6 +1538,30 @@ func (ec *executionContext) field_Mutation_saveLink_args(ctx context.Context, ra
 		}
 	}
 	args["input"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Mutation_updateTag_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["slug"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("slug"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["slug"] = arg0
+	var arg1 model.UpdateTagInput
+	if tmp, ok := rawArgs["input"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("input"))
+		arg1, err = ec.unmarshalNUpdateTagInput2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUpdateTagInput(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["input"] = arg1
 	return args, nil
 }
 
@@ -843,6 +1637,105 @@ func (ec *executionContext) field_Query_syncLink_args(ctx context.Context, rawAr
 		}
 	}
 	args["linkID"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_taxonomyTag_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 string
+	if tmp, ok := rawArgs["slug"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("slug"))
+		arg0, err = ec.unmarshalNString2string(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["slug"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_taxonomyTags_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 *string
+	if tmp, ok := rawArgs["search"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("search"))
+		arg0, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["search"] = arg0
+	var arg1 *string
+	if tmp, ok := rawArgs["category"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("category"))
+		arg1, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["category"] = arg1
+	var arg2 *int
+	if tmp, ok := rawArgs["page"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("page"))
+		arg2, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["page"] = arg2
+	var arg3 *int
+	if tmp, ok := rawArgs["perPage"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("perPage"))
+		arg3, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["perPage"] = arg3
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_unmappedTags_args(ctx context.Context, rawArgs map[string]interface{}) (map[string]interface{}, error) {
+	var err error
+	args := map[string]interface{}{}
+	var arg0 *string
+	if tmp, ok := rawArgs["source"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("source"))
+		arg0, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["source"] = arg0
+	var arg1 *string
+	if tmp, ok := rawArgs["search"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("search"))
+		arg1, err = ec.unmarshalOString2ᚖstring(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["search"] = arg1
+	var arg2 *int
+	if tmp, ok := rawArgs["page"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("page"))
+		arg2, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["page"] = arg2
+	var arg3 *int
+	if tmp, ok := rawArgs["perPage"]; ok {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("perPage"))
+		arg3, err = ec.unmarshalOInt2ᚖint(ctx, tmp)
+		if err != nil {
+			return nil, err
+		}
+	}
+	args["perPage"] = arg3
 	return args, nil
 }
 
@@ -1344,6 +2237,475 @@ func (ec *executionContext) fieldContext_Mutation_saveLink(ctx context.Context, 
 	return fc, nil
 }
 
+func (ec *executionContext) _Mutation_mapSourceTag(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Mutation_mapSourceTag(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Mutation().MapSourceTag(rctx, fc.Args["source"].(string), fc.Args["sourceKey"].(string), fc.Args["tagSlug"].(string))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TagAliasChange); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TagAliasChange`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagAliasChange)
+	fc.Result = res
+	return ec.marshalNTagAliasChange2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Mutation_mapSourceTag(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_TagAliasChange_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_TagAliasChange_sourceKey(ctx, field)
+			case "tag":
+				return ec.fieldContext_TagAliasChange_tag(ctx, field)
+			case "ignored":
+				return ec.fieldContext_TagAliasChange_ignored(ctx, field)
+			case "retaggedTitles":
+				return ec.fieldContext_TagAliasChange_retaggedTitles(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagAliasChange", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_mapSourceTag_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Mutation_createTagFromSource(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Mutation_createTagFromSource(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Mutation().CreateTagFromSource(rctx, fc.Args["source"].(string), fc.Args["sourceKey"].(string), fc.Args["input"].(model.CreateTagInput))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TagAliasChange); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TagAliasChange`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagAliasChange)
+	fc.Result = res
+	return ec.marshalNTagAliasChange2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Mutation_createTagFromSource(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_TagAliasChange_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_TagAliasChange_sourceKey(ctx, field)
+			case "tag":
+				return ec.fieldContext_TagAliasChange_tag(ctx, field)
+			case "ignored":
+				return ec.fieldContext_TagAliasChange_ignored(ctx, field)
+			case "retaggedTitles":
+				return ec.fieldContext_TagAliasChange_retaggedTitles(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagAliasChange", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_createTagFromSource_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Mutation_ignoreSourceTag(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Mutation_ignoreSourceTag(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Mutation().IgnoreSourceTag(rctx, fc.Args["source"].(string), fc.Args["sourceKey"].(string), fc.Args["note"].(*string))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TagAliasChange); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TagAliasChange`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagAliasChange)
+	fc.Result = res
+	return ec.marshalNTagAliasChange2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Mutation_ignoreSourceTag(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_TagAliasChange_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_TagAliasChange_sourceKey(ctx, field)
+			case "tag":
+				return ec.fieldContext_TagAliasChange_tag(ctx, field)
+			case "ignored":
+				return ec.fieldContext_TagAliasChange_ignored(ctx, field)
+			case "retaggedTitles":
+				return ec.fieldContext_TagAliasChange_retaggedTitles(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagAliasChange", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_ignoreSourceTag_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Mutation_updateTag(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Mutation_updateTag(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Mutation().UpdateTag(rctx, fc.Args["slug"].(string), fc.Args["input"].(model.UpdateTagInput))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TaxonomyTag); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TaxonomyTag`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TaxonomyTag)
+	fc.Result = res
+	return ec.marshalNTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Mutation_updateTag(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_TaxonomyTag_id(ctx, field)
+			case "slug":
+				return ec.fieldContext_TaxonomyTag_slug(ctx, field)
+			case "name":
+				return ec.fieldContext_TaxonomyTag_name(ctx, field)
+			case "category":
+				return ec.fieldContext_TaxonomyTag_category(ctx, field)
+			case "description":
+				return ec.fieldContext_TaxonomyTag_description(ctx, field)
+			case "isAdult":
+				return ec.fieldContext_TaxonomyTag_isAdult(ctx, field)
+			case "parentSlug":
+				return ec.fieldContext_TaxonomyTag_parentSlug(ctx, field)
+			case "aliasCount":
+				return ec.fieldContext_TaxonomyTag_aliasCount(ctx, field)
+			case "titleCount":
+				return ec.fieldContext_TaxonomyTag_titleCount(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_TaxonomyTag_createdAt(ctx, field)
+			case "updatedAt":
+				return ec.fieldContext_TaxonomyTag_updatedAt(ctx, field)
+			case "aliases":
+				return ec.fieldContext_TaxonomyTag_aliases(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TaxonomyTag", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_updateTag_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Mutation_remapAlias(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Mutation_remapAlias(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Mutation().RemapAlias(rctx, fc.Args["source"].(string), fc.Args["sourceKey"].(string), fc.Args["tagSlug"].(*string), fc.Args["ignore"].(*bool), fc.Args["note"].(*string))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TagAliasChange); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TagAliasChange`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagAliasChange)
+	fc.Result = res
+	return ec.marshalNTagAliasChange2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Mutation_remapAlias(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Mutation",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_TagAliasChange_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_TagAliasChange_sourceKey(ctx, field)
+			case "tag":
+				return ec.fieldContext_TagAliasChange_tag(ctx, field)
+			case "ignored":
+				return ec.fieldContext_TagAliasChange_ignored(ctx, field)
+			case "retaggedTitles":
+				return ec.fieldContext_TagAliasChange_retaggedTitles(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagAliasChange", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Mutation_remapAlias_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Query_searchTheTVDB(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_Query_searchTheTVDB(ctx, field)
 	if err != nil {
@@ -1696,6 +3058,354 @@ func (ec *executionContext) fieldContext_Query_syncIDs(ctx context.Context, fiel
 	return fc, nil
 }
 
+func (ec *executionContext) _Query_taxonomyTags(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_taxonomyTags(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Query().TaxonomyTags(rctx, fc.Args["search"].(*string), fc.Args["category"].(*string), fc.Args["page"].(*int), fc.Args["perPage"].(*int))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TagPage); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TagPage`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagPage)
+	fc.Result = res
+	return ec.marshalNTagPage2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagPage(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_taxonomyTags(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "items":
+				return ec.fieldContext_TagPage_items(ctx, field)
+			case "total":
+				return ec.fieldContext_TagPage_total(ctx, field)
+			case "page":
+				return ec.fieldContext_TagPage_page(ctx, field)
+			case "perPage":
+				return ec.fieldContext_TagPage_perPage(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagPage", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_taxonomyTags_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_taxonomyTag(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_taxonomyTag(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Query().TaxonomyTag(rctx, fc.Args["slug"].(string))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.TaxonomyTag); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.TaxonomyTag`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*model.TaxonomyTag)
+	fc.Result = res
+	return ec.marshalOTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_taxonomyTag(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_TaxonomyTag_id(ctx, field)
+			case "slug":
+				return ec.fieldContext_TaxonomyTag_slug(ctx, field)
+			case "name":
+				return ec.fieldContext_TaxonomyTag_name(ctx, field)
+			case "category":
+				return ec.fieldContext_TaxonomyTag_category(ctx, field)
+			case "description":
+				return ec.fieldContext_TaxonomyTag_description(ctx, field)
+			case "isAdult":
+				return ec.fieldContext_TaxonomyTag_isAdult(ctx, field)
+			case "parentSlug":
+				return ec.fieldContext_TaxonomyTag_parentSlug(ctx, field)
+			case "aliasCount":
+				return ec.fieldContext_TaxonomyTag_aliasCount(ctx, field)
+			case "titleCount":
+				return ec.fieldContext_TaxonomyTag_titleCount(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_TaxonomyTag_createdAt(ctx, field)
+			case "updatedAt":
+				return ec.fieldContext_TaxonomyTag_updatedAt(ctx, field)
+			case "aliases":
+				return ec.fieldContext_TaxonomyTag_aliases(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TaxonomyTag", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_taxonomyTag_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_unmappedTags(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_unmappedTags(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Query().UnmappedTags(rctx, fc.Args["source"].(*string), fc.Args["search"].(*string), fc.Args["page"].(*int), fc.Args["perPage"].(*int))
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.(*model.UnmappedTagPage); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be *github.com/weeb-vip/scraper-api/graph/model.UnmappedTagPage`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(*model.UnmappedTagPage)
+	fc.Result = res
+	return ec.marshalNUnmappedTagPage2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTagPage(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_unmappedTags(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "items":
+				return ec.fieldContext_UnmappedTagPage_items(ctx, field)
+			case "total":
+				return ec.fieldContext_UnmappedTagPage_total(ctx, field)
+			case "page":
+				return ec.fieldContext_UnmappedTagPage_page(ctx, field)
+			case "perPage":
+				return ec.fieldContext_UnmappedTagPage_perPage(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type UnmappedTagPage", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_unmappedTags_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_unmappedTagSources(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_Query_unmappedTagSources(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		directive0 := func(rctx context.Context) (interface{}, error) {
+			ctx = rctx // use context from middleware stack in children
+			return ec.resolvers.Query().UnmappedTagSources(rctx)
+		}
+		directive1 := func(ctx context.Context) (interface{}, error) {
+			role, err := ec.unmarshalNString2string(ctx, "admin")
+			if err != nil {
+				return nil, err
+			}
+			if ec.directives.HasRole == nil {
+				return nil, errors.New("directive hasRole is not implemented")
+			}
+			return ec.directives.HasRole(ctx, nil, directive0, role)
+		}
+
+		tmp, err := directive1(rctx)
+		if err != nil {
+			return nil, graphql.ErrorOnPath(ctx, err)
+		}
+		if tmp == nil {
+			return nil, nil
+		}
+		if data, ok := tmp.([]string); ok {
+			return data, nil
+		}
+		return nil, fmt.Errorf(`unexpected type %T from directive, should be []string`, tmp)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]string)
+	fc.Result = res
+	return ec.marshalNString2ᚕstringᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_Query_unmappedTagSources(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Query__entities(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
 	fc, err := ec.fieldContext_Query__entities(ctx, field)
 	if err != nil {
@@ -1967,6 +3677,1469 @@ func (ec *executionContext) fieldContext_ScraperAPI_version(ctx context.Context,
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_source(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_source(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Source, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_source(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_sourceKey(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_sourceKey(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SourceKey, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_sourceKey(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_tagSlug(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_tagSlug(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.TagSlug, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_tagSlug(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_ignored(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_ignored(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Ignored, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_ignored(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_createdBy(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_createdBy(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.CreatedBy, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_createdBy(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_titleCount(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_titleCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.TitleCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_titleCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_createdAt(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_createdAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.CreatedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_createdAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAlias_updatedAt(ctx context.Context, field graphql.CollectedField, obj *model.TagAlias) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAlias_updatedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.UpdatedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAlias_updatedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAlias",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAliasChange_source(ctx context.Context, field graphql.CollectedField, obj *model.TagAliasChange) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAliasChange_source(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Source, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAliasChange_source(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAliasChange",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAliasChange_sourceKey(ctx context.Context, field graphql.CollectedField, obj *model.TagAliasChange) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAliasChange_sourceKey(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SourceKey, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAliasChange_sourceKey(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAliasChange",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAliasChange_tag(ctx context.Context, field graphql.CollectedField, obj *model.TagAliasChange) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAliasChange_tag(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Tag, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*model.TaxonomyTag)
+	fc.Result = res
+	return ec.marshalOTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAliasChange_tag(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAliasChange",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_TaxonomyTag_id(ctx, field)
+			case "slug":
+				return ec.fieldContext_TaxonomyTag_slug(ctx, field)
+			case "name":
+				return ec.fieldContext_TaxonomyTag_name(ctx, field)
+			case "category":
+				return ec.fieldContext_TaxonomyTag_category(ctx, field)
+			case "description":
+				return ec.fieldContext_TaxonomyTag_description(ctx, field)
+			case "isAdult":
+				return ec.fieldContext_TaxonomyTag_isAdult(ctx, field)
+			case "parentSlug":
+				return ec.fieldContext_TaxonomyTag_parentSlug(ctx, field)
+			case "aliasCount":
+				return ec.fieldContext_TaxonomyTag_aliasCount(ctx, field)
+			case "titleCount":
+				return ec.fieldContext_TaxonomyTag_titleCount(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_TaxonomyTag_createdAt(ctx, field)
+			case "updatedAt":
+				return ec.fieldContext_TaxonomyTag_updatedAt(ctx, field)
+			case "aliases":
+				return ec.fieldContext_TaxonomyTag_aliases(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TaxonomyTag", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAliasChange_ignored(ctx context.Context, field graphql.CollectedField, obj *model.TagAliasChange) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAliasChange_ignored(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Ignored, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAliasChange_ignored(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAliasChange",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagAliasChange_retaggedTitles(ctx context.Context, field graphql.CollectedField, obj *model.TagAliasChange) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagAliasChange_retaggedTitles(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.RetaggedTitles, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagAliasChange_retaggedTitles(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagAliasChange",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagExampleMedia_id(ctx context.Context, field graphql.CollectedField, obj *model.TagExampleMedia) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagExampleMedia_id(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNID2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagExampleMedia_id(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagExampleMedia",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ID does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagExampleMedia_kind(ctx context.Context, field graphql.CollectedField, obj *model.TagExampleMedia) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagExampleMedia_kind(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Kind, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagExampleMedia_kind(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagExampleMedia",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagExampleMedia_title(ctx context.Context, field graphql.CollectedField, obj *model.TagExampleMedia) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagExampleMedia_title(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Title, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagExampleMedia_title(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagExampleMedia",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagPage_items(ctx context.Context, field graphql.CollectedField, obj *model.TagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagPage_items(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Items, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*model.TaxonomyTag)
+	fc.Result = res
+	return ec.marshalNTaxonomyTag2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTagᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagPage_items(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_TaxonomyTag_id(ctx, field)
+			case "slug":
+				return ec.fieldContext_TaxonomyTag_slug(ctx, field)
+			case "name":
+				return ec.fieldContext_TaxonomyTag_name(ctx, field)
+			case "category":
+				return ec.fieldContext_TaxonomyTag_category(ctx, field)
+			case "description":
+				return ec.fieldContext_TaxonomyTag_description(ctx, field)
+			case "isAdult":
+				return ec.fieldContext_TaxonomyTag_isAdult(ctx, field)
+			case "parentSlug":
+				return ec.fieldContext_TaxonomyTag_parentSlug(ctx, field)
+			case "aliasCount":
+				return ec.fieldContext_TaxonomyTag_aliasCount(ctx, field)
+			case "titleCount":
+				return ec.fieldContext_TaxonomyTag_titleCount(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_TaxonomyTag_createdAt(ctx, field)
+			case "updatedAt":
+				return ec.fieldContext_TaxonomyTag_updatedAt(ctx, field)
+			case "aliases":
+				return ec.fieldContext_TaxonomyTag_aliases(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TaxonomyTag", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagPage_total(ctx context.Context, field graphql.CollectedField, obj *model.TagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagPage_total(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Total, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagPage_total(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagPage_page(ctx context.Context, field graphql.CollectedField, obj *model.TagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagPage_page(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Page, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagPage_page(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TagPage_perPage(ctx context.Context, field graphql.CollectedField, obj *model.TagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TagPage_perPage(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PerPage, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TagPage_perPage(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_id(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_id(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ID, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNID2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_id(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type ID does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_slug(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_slug(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Slug, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_slug(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_name(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_category(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_category(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Category, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_category(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_description(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_description(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Description, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_description(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_isAdult(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_isAdult(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.IsAdult, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(bool)
+	fc.Result = res
+	return ec.marshalNBoolean2bool(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_isAdult(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Boolean does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_parentSlug(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_parentSlug(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.ParentSlug, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*string)
+	fc.Result = res
+	return ec.marshalOString2ᚖstring(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_parentSlug(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_aliasCount(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_aliasCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.AliasCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_aliasCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_titleCount(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_titleCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.TitleCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_titleCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_createdAt(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_createdAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.CreatedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_createdAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_updatedAt(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_updatedAt(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.UpdatedAt, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_updatedAt(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _TaxonomyTag_aliases(ctx context.Context, field graphql.CollectedField, obj *model.TaxonomyTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_TaxonomyTag_aliases(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return ec.resolvers.TaxonomyTag().Aliases(rctx, obj)
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*model.TagAlias)
+	fc.Result = res
+	return ec.marshalNTagAlias2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_TaxonomyTag_aliases(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "TaxonomyTag",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_TagAlias_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_TagAlias_sourceKey(ctx, field)
+			case "tagSlug":
+				return ec.fieldContext_TagAlias_tagSlug(ctx, field)
+			case "ignored":
+				return ec.fieldContext_TagAlias_ignored(ctx, field)
+			case "createdBy":
+				return ec.fieldContext_TagAlias_createdBy(ctx, field)
+			case "titleCount":
+				return ec.fieldContext_TagAlias_titleCount(ctx, field)
+			case "createdAt":
+				return ec.fieldContext_TagAlias_createdAt(ctx, field)
+			case "updatedAt":
+				return ec.fieldContext_TagAlias_updatedAt(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagAlias", field.Name)
 		},
 	}
 	return fc, nil
@@ -2735,6 +5908,511 @@ func (ec *executionContext) fieldContext_TranslationTuple_value(ctx context.Cont
 		IsResolver: false,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_source(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_source(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Source, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_source(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_sourceKey(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_sourceKey(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SourceKey, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_sourceKey(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_name(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_name(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Name, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(string)
+	fc.Result = res
+	return ec.marshalNString2string(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_name(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_firstSeen(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_firstSeen(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.FirstSeen, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_firstSeen(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_lastSeen(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_lastSeen(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.LastSeen, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(time.Time)
+	fc.Result = res
+	return ec.marshalNTime2timeᚐTime(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_lastSeen(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_seenCount(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_seenCount(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.SeenCount, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_seenCount(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTag_example(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTag) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTag_example(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Example, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		return graphql.Null
+	}
+	res := resTmp.(*model.TagExampleMedia)
+	fc.Result = res
+	return ec.marshalOTagExampleMedia2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagExampleMedia(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTag_example(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTag",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "id":
+				return ec.fieldContext_TagExampleMedia_id(ctx, field)
+			case "kind":
+				return ec.fieldContext_TagExampleMedia_kind(ctx, field)
+			case "title":
+				return ec.fieldContext_TagExampleMedia_title(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type TagExampleMedia", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTagPage_items(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTagPage_items(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Items, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.([]*model.UnmappedTag)
+	fc.Result = res
+	return ec.marshalNUnmappedTag2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTagᚄ(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTagPage_items(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "source":
+				return ec.fieldContext_UnmappedTag_source(ctx, field)
+			case "sourceKey":
+				return ec.fieldContext_UnmappedTag_sourceKey(ctx, field)
+			case "name":
+				return ec.fieldContext_UnmappedTag_name(ctx, field)
+			case "firstSeen":
+				return ec.fieldContext_UnmappedTag_firstSeen(ctx, field)
+			case "lastSeen":
+				return ec.fieldContext_UnmappedTag_lastSeen(ctx, field)
+			case "seenCount":
+				return ec.fieldContext_UnmappedTag_seenCount(ctx, field)
+			case "example":
+				return ec.fieldContext_UnmappedTag_example(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type UnmappedTag", field.Name)
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTagPage_total(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTagPage_total(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Total, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTagPage_total(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTagPage_page(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTagPage_page(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.Page, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTagPage_page(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _UnmappedTagPage_perPage(ctx context.Context, field graphql.CollectedField, obj *model.UnmappedTagPage) (ret graphql.Marshaler) {
+	fc, err := ec.fieldContext_UnmappedTagPage_perPage(ctx, field)
+	if err != nil {
+		return graphql.Null
+	}
+	ctx = graphql.WithFieldContext(ctx, fc)
+	defer func() {
+		if r := recover(); r != nil {
+			ec.Error(ctx, ec.Recover(ctx, r))
+			ret = graphql.Null
+		}
+	}()
+	resTmp, err := ec.ResolverMiddleware(ctx, func(rctx context.Context) (interface{}, error) {
+		ctx = rctx // use context from middleware stack in children
+		return obj.PerPage, nil
+	})
+	if err != nil {
+		ec.Error(ctx, err)
+		return graphql.Null
+	}
+	if resTmp == nil {
+		if !graphql.HasFieldError(ctx, fc) {
+			ec.Errorf(ctx, "must not be null")
+		}
+		return graphql.Null
+	}
+	res := resTmp.(int)
+	fc.Result = res
+	return ec.marshalNInt2int(ctx, field.Selections, res)
+}
+
+func (ec *executionContext) fieldContext_UnmappedTagPage_perPage(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "UnmappedTagPage",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Int does not have child fields")
 		},
 	}
 	return fc, nil
@@ -4554,6 +8232,80 @@ func (ec *executionContext) fieldContext___Type_specifiedByURL(ctx context.Conte
 
 // region    **************************** input.gotpl *****************************
 
+func (ec *executionContext) unmarshalInputCreateTagInput(ctx context.Context, obj interface{}) (model.CreateTagInput, error) {
+	var it model.CreateTagInput
+	asMap := map[string]interface{}{}
+	for k, v := range obj.(map[string]interface{}) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"slug", "name", "category", "isAdult", "parentSlug", "description"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "slug":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("slug"))
+			data, err := ec.unmarshalNString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Slug = data
+		case "name":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("name"))
+			data, err := ec.unmarshalNString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Name = data
+		case "category":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("category"))
+			data, err := ec.unmarshalNString2string(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Category = data
+		case "isAdult":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("isAdult"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.IsAdult = data
+		case "parentSlug":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("parentSlug"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.ParentSlug = data
+		case "description":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("description"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Description = data
+		}
+	}
+
+	return it, nil
+}
+
 func (ec *executionContext) unmarshalInputSaveLinkInput(ctx context.Context, obj interface{}) (model.SaveLinkInput, error) {
 	var it model.SaveLinkInput
 	asMap := map[string]interface{}{}
@@ -4633,6 +8385,71 @@ func (ec *executionContext) unmarshalInputTheTVDBSearchInput(ctx context.Context
 				return it, err
 			}
 			it.Query = data
+		}
+	}
+
+	return it, nil
+}
+
+func (ec *executionContext) unmarshalInputUpdateTagInput(ctx context.Context, obj interface{}) (model.UpdateTagInput, error) {
+	var it model.UpdateTagInput
+	asMap := map[string]interface{}{}
+	for k, v := range obj.(map[string]interface{}) {
+		asMap[k] = v
+	}
+
+	fieldsInOrder := [...]string{"name", "category", "isAdult", "parentSlug", "description"}
+	for _, k := range fieldsInOrder {
+		v, ok := asMap[k]
+		if !ok {
+			continue
+		}
+		switch k {
+		case "name":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("name"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Name = data
+		case "category":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("category"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Category = data
+		case "isAdult":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("isAdult"))
+			data, err := ec.unmarshalOBoolean2ᚖbool(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.IsAdult = data
+		case "parentSlug":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("parentSlug"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.ParentSlug = graphql.OmittableOf(data)
+		case "description":
+			var err error
+
+			ctx := graphql.WithPathContext(ctx, graphql.NewPathWithField("description"))
+			data, err := ec.unmarshalOString2ᚖstring(ctx, v)
+			if err != nil {
+				return it, err
+			}
+			it.Description = graphql.OmittableOf(data)
 		}
 	}
 
@@ -4887,6 +8704,41 @@ func (ec *executionContext) _Mutation(ctx context.Context, sel ast.SelectionSet)
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		case "mapSourceTag":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_mapSourceTag(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "createTagFromSource":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_createTagFromSource(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "ignoreSourceTag":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_ignoreSourceTag(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "updateTag":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_updateTag(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "remapAlias":
+			out.Values[i] = ec.OperationContext.RootResolverMiddleware(innerCtx, func(ctx context.Context) (res graphql.Marshaler) {
+				return ec._Mutation_remapAlias(ctx, field)
+			})
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -5030,6 +8882,91 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 			}
 
 			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "taxonomyTags":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_taxonomyTags(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&fs.Invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "taxonomyTag":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_taxonomyTag(ctx, field)
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "unmappedTags":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_unmappedTags(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&fs.Invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "unmappedTagSources":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_unmappedTagSources(ctx, field)
+				if res == graphql.Null {
+					atomic.AddUint32(&fs.Invalids, 1)
+				}
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
 		case "_entities":
 			field := field
 
@@ -5121,6 +9058,352 @@ func (ec *executionContext) _ScraperAPI(ctx context.Context, sel ast.SelectionSe
 			if out.Values[i] == graphql.Null {
 				out.Invalids++
 			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var tagAliasImplementors = []string{"TagAlias"}
+
+func (ec *executionContext) _TagAlias(ctx context.Context, sel ast.SelectionSet, obj *model.TagAlias) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, tagAliasImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("TagAlias")
+		case "source":
+			out.Values[i] = ec._TagAlias_source(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "sourceKey":
+			out.Values[i] = ec._TagAlias_sourceKey(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "tagSlug":
+			out.Values[i] = ec._TagAlias_tagSlug(ctx, field, obj)
+		case "ignored":
+			out.Values[i] = ec._TagAlias_ignored(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "createdBy":
+			out.Values[i] = ec._TagAlias_createdBy(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "titleCount":
+			out.Values[i] = ec._TagAlias_titleCount(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "createdAt":
+			out.Values[i] = ec._TagAlias_createdAt(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "updatedAt":
+			out.Values[i] = ec._TagAlias_updatedAt(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var tagAliasChangeImplementors = []string{"TagAliasChange"}
+
+func (ec *executionContext) _TagAliasChange(ctx context.Context, sel ast.SelectionSet, obj *model.TagAliasChange) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, tagAliasChangeImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("TagAliasChange")
+		case "source":
+			out.Values[i] = ec._TagAliasChange_source(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "sourceKey":
+			out.Values[i] = ec._TagAliasChange_sourceKey(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "tag":
+			out.Values[i] = ec._TagAliasChange_tag(ctx, field, obj)
+		case "ignored":
+			out.Values[i] = ec._TagAliasChange_ignored(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "retaggedTitles":
+			out.Values[i] = ec._TagAliasChange_retaggedTitles(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var tagExampleMediaImplementors = []string{"TagExampleMedia"}
+
+func (ec *executionContext) _TagExampleMedia(ctx context.Context, sel ast.SelectionSet, obj *model.TagExampleMedia) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, tagExampleMediaImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("TagExampleMedia")
+		case "id":
+			out.Values[i] = ec._TagExampleMedia_id(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "kind":
+			out.Values[i] = ec._TagExampleMedia_kind(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "title":
+			out.Values[i] = ec._TagExampleMedia_title(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var tagPageImplementors = []string{"TagPage"}
+
+func (ec *executionContext) _TagPage(ctx context.Context, sel ast.SelectionSet, obj *model.TagPage) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, tagPageImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("TagPage")
+		case "items":
+			out.Values[i] = ec._TagPage_items(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "total":
+			out.Values[i] = ec._TagPage_total(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "page":
+			out.Values[i] = ec._TagPage_page(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "perPage":
+			out.Values[i] = ec._TagPage_perPage(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var taxonomyTagImplementors = []string{"TaxonomyTag"}
+
+func (ec *executionContext) _TaxonomyTag(ctx context.Context, sel ast.SelectionSet, obj *model.TaxonomyTag) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, taxonomyTagImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("TaxonomyTag")
+		case "id":
+			out.Values[i] = ec._TaxonomyTag_id(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "slug":
+			out.Values[i] = ec._TaxonomyTag_slug(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "name":
+			out.Values[i] = ec._TaxonomyTag_name(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "category":
+			out.Values[i] = ec._TaxonomyTag_category(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "description":
+			out.Values[i] = ec._TaxonomyTag_description(ctx, field, obj)
+		case "isAdult":
+			out.Values[i] = ec._TaxonomyTag_isAdult(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "parentSlug":
+			out.Values[i] = ec._TaxonomyTag_parentSlug(ctx, field, obj)
+		case "aliasCount":
+			out.Values[i] = ec._TaxonomyTag_aliasCount(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "titleCount":
+			out.Values[i] = ec._TaxonomyTag_titleCount(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "createdAt":
+			out.Values[i] = ec._TaxonomyTag_createdAt(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "updatedAt":
+			out.Values[i] = ec._TaxonomyTag_updatedAt(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				atomic.AddUint32(&out.Invalids, 1)
+			}
+		case "aliases":
+			field := field
+
+			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._TaxonomyTag_aliases(ctx, field, obj)
+				if res == graphql.Null {
+					atomic.AddUint32(&fs.Invalids, 1)
+				}
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -5283,6 +9566,126 @@ func (ec *executionContext) _TranslationTuple(ctx context.Context, sel ast.Selec
 			out.Values[i] = ec._TranslationTuple_key(ctx, field, obj)
 		case "value":
 			out.Values[i] = ec._TranslationTuple_value(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var unmappedTagImplementors = []string{"UnmappedTag"}
+
+func (ec *executionContext) _UnmappedTag(ctx context.Context, sel ast.SelectionSet, obj *model.UnmappedTag) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, unmappedTagImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("UnmappedTag")
+		case "source":
+			out.Values[i] = ec._UnmappedTag_source(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "sourceKey":
+			out.Values[i] = ec._UnmappedTag_sourceKey(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "name":
+			out.Values[i] = ec._UnmappedTag_name(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "firstSeen":
+			out.Values[i] = ec._UnmappedTag_firstSeen(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "lastSeen":
+			out.Values[i] = ec._UnmappedTag_lastSeen(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "seenCount":
+			out.Values[i] = ec._UnmappedTag_seenCount(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "example":
+			out.Values[i] = ec._UnmappedTag_example(ctx, field, obj)
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.processDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
+var unmappedTagPageImplementors = []string{"UnmappedTagPage"}
+
+func (ec *executionContext) _UnmappedTagPage(ctx context.Context, sel ast.SelectionSet, obj *model.UnmappedTagPage) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, unmappedTagPageImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("UnmappedTagPage")
+		case "items":
+			out.Values[i] = ec._UnmappedTagPage_items(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "total":
+			out.Values[i] = ec._UnmappedTagPage_total(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "page":
+			out.Values[i] = ec._UnmappedTagPage_page(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
+		case "perPage":
+			out.Values[i] = ec._UnmappedTagPage_perPage(ctx, field, obj)
+			if out.Values[i] == graphql.Null {
+				out.Invalids++
+			}
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -5697,6 +10100,11 @@ func (ec *executionContext) marshalNBoolean2bool(ctx context.Context, sel ast.Se
 	return res
 }
 
+func (ec *executionContext) unmarshalNCreateTagInput2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐCreateTagInput(ctx context.Context, v interface{}) (model.CreateTagInput, error) {
+	res, err := ec.unmarshalInputCreateTagInput(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
 func (ec *executionContext) unmarshalNID2string(ctx context.Context, v interface{}) (string, error) {
 	res, err := graphql.UnmarshalID(v)
 	return res, graphql.ErrorOnPath(ctx, err)
@@ -5770,6 +10178,178 @@ func (ec *executionContext) marshalNString2string(ctx context.Context, sel ast.S
 	return res
 }
 
+func (ec *executionContext) unmarshalNString2ᚕstringᚄ(ctx context.Context, v interface{}) ([]string, error) {
+	var vSlice []interface{}
+	if v != nil {
+		vSlice = graphql.CoerceList(v)
+	}
+	var err error
+	res := make([]string, len(vSlice))
+	for i := range vSlice {
+		ctx := graphql.WithPathContext(ctx, graphql.NewPathWithIndex(i))
+		res[i], err = ec.unmarshalNString2string(ctx, vSlice[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (ec *executionContext) marshalNString2ᚕstringᚄ(ctx context.Context, sel ast.SelectionSet, v []string) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	for i := range v {
+		ret[i] = ec.marshalNString2string(ctx, sel, v[i])
+	}
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNTagAlias2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.TagAlias) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNTagAlias2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAlias(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNTagAlias2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAlias(ctx context.Context, sel ast.SelectionSet, v *model.TagAlias) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._TagAlias(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNTagAliasChange2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx context.Context, sel ast.SelectionSet, v model.TagAliasChange) graphql.Marshaler {
+	return ec._TagAliasChange(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNTagAliasChange2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagAliasChange(ctx context.Context, sel ast.SelectionSet, v *model.TagAliasChange) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._TagAliasChange(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNTagPage2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagPage(ctx context.Context, sel ast.SelectionSet, v model.TagPage) graphql.Marshaler {
+	return ec._TagPage(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNTagPage2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagPage(ctx context.Context, sel ast.SelectionSet, v *model.TagPage) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._TagPage(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNTaxonomyTag2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx context.Context, sel ast.SelectionSet, v model.TaxonomyTag) graphql.Marshaler {
+	return ec._TaxonomyTag(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNTaxonomyTag2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTagᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.TaxonomyTag) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx context.Context, sel ast.SelectionSet, v *model.TaxonomyTag) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._TaxonomyTag(ctx, sel, v)
+}
+
 func (ec *executionContext) marshalNTheTVDBAnime2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTheTVDBAnime(ctx context.Context, sel ast.SelectionSet, v *model.TheTVDBAnime) graphql.Marshaler {
 	if v == nil {
 		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
@@ -5788,6 +10368,94 @@ func (ec *executionContext) marshalNTheTVDBEpisode2ᚖgithubᚗcomᚋweebᚑvip�
 		return graphql.Null
 	}
 	return ec._TheTVDBEpisode(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNTime2timeᚐTime(ctx context.Context, v interface{}) (time.Time, error) {
+	res, err := graphql.UnmarshalTime(v)
+	return res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalNTime2timeᚐTime(ctx context.Context, sel ast.SelectionSet, v time.Time) graphql.Marshaler {
+	res := graphql.MarshalTime(v)
+	if res == graphql.Null {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+	}
+	return res
+}
+
+func (ec *executionContext) marshalNUnmappedTag2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTagᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.UnmappedTag) graphql.Marshaler {
+	ret := make(graphql.Array, len(v))
+	var wg sync.WaitGroup
+	isLen1 := len(v) == 1
+	if !isLen1 {
+		wg.Add(len(v))
+	}
+	for i := range v {
+		i := i
+		fc := &graphql.FieldContext{
+			Index:  &i,
+			Result: &v[i],
+		}
+		ctx := graphql.WithFieldContext(ctx, fc)
+		f := func(i int) {
+			defer func() {
+				if r := recover(); r != nil {
+					ec.Error(ctx, ec.Recover(ctx, r))
+					ret = nil
+				}
+			}()
+			if !isLen1 {
+				defer wg.Done()
+			}
+			ret[i] = ec.marshalNUnmappedTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTag(ctx, sel, v[i])
+		}
+		if isLen1 {
+			f(i)
+		} else {
+			go f(i)
+		}
+
+	}
+	wg.Wait()
+
+	for _, e := range ret {
+		if e == graphql.Null {
+			return graphql.Null
+		}
+	}
+
+	return ret
+}
+
+func (ec *executionContext) marshalNUnmappedTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTag(ctx context.Context, sel ast.SelectionSet, v *model.UnmappedTag) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._UnmappedTag(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalNUnmappedTagPage2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTagPage(ctx context.Context, sel ast.SelectionSet, v model.UnmappedTagPage) graphql.Marshaler {
+	return ec._UnmappedTagPage(ctx, sel, &v)
+}
+
+func (ec *executionContext) marshalNUnmappedTagPage2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUnmappedTagPage(ctx context.Context, sel ast.SelectionSet, v *model.UnmappedTagPage) graphql.Marshaler {
+	if v == nil {
+		if !graphql.HasFieldError(ctx, graphql.GetFieldContext(ctx)) {
+			ec.Errorf(ctx, "the requested element is null which the schema does not allow")
+		}
+		return graphql.Null
+	}
+	return ec._UnmappedTagPage(ctx, sel, v)
+}
+
+func (ec *executionContext) unmarshalNUpdateTagInput2githubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐUpdateTagInput(ctx context.Context, v interface{}) (model.UpdateTagInput, error) {
+	res, err := ec.unmarshalInputUpdateTagInput(ctx, v)
+	return res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) unmarshalN_Any2map(ctx context.Context, v interface{}) (map[string]interface{}, error) {
@@ -6179,6 +10847,22 @@ func (ec *executionContext) marshalOBoolean2ᚖbool(ctx context.Context, sel ast
 	return res
 }
 
+func (ec *executionContext) unmarshalOInt2ᚖint(ctx context.Context, v interface{}) (*int, error) {
+	if v == nil {
+		return nil, nil
+	}
+	res, err := graphql.UnmarshalInt(v)
+	return &res, graphql.ErrorOnPath(ctx, err)
+}
+
+func (ec *executionContext) marshalOInt2ᚖint(ctx context.Context, sel ast.SelectionSet, v *int) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	res := graphql.MarshalInt(*v)
+	return res
+}
+
 func (ec *executionContext) marshalOLink2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐLinkᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.Link) graphql.Marshaler {
 	if v == nil {
 		return graphql.Null
@@ -6296,6 +10980,20 @@ func (ec *executionContext) marshalOString2ᚖstring(ctx context.Context, sel as
 	}
 	res := graphql.MarshalString(*v)
 	return res
+}
+
+func (ec *executionContext) marshalOTagExampleMedia2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTagExampleMedia(ctx context.Context, sel ast.SelectionSet, v *model.TagExampleMedia) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._TagExampleMedia(ctx, sel, v)
+}
+
+func (ec *executionContext) marshalOTaxonomyTag2ᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTaxonomyTag(ctx context.Context, sel ast.SelectionSet, v *model.TaxonomyTag) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._TaxonomyTag(ctx, sel, v)
 }
 
 func (ec *executionContext) marshalOTheTVDBAnime2ᚕᚖgithubᚗcomᚋweebᚑvipᚋscraperᚑapiᚋgraphᚋmodelᚐTheTVDBAnimeᚄ(ctx context.Context, sel ast.SelectionSet, v []*model.TheTVDBAnime) graphql.Marshaler {
