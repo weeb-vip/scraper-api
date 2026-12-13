@@ -23,6 +23,17 @@ type stubService struct {
 	cancelled  string
 	events     []scrape_jobs.Event
 	getErr     error
+	requested  scrape_jobs.ScrapeRequest
+}
+
+func (s *stubService) Request(_ context.Context, req scrape_jobs.ScrapeRequest, by string) (*scrape_jobs.RequestResult, error) {
+	s.requested, s.by = req, by
+	if s.triggerErr != nil {
+		return nil, s.triggerErr
+	}
+	return &scrape_jobs.RequestResult{ID: "req-1", Runs: []scrape_jobs.Run{
+		{Name: "scrape-anilist-1", Request: "req-1", Summary: "Anime · Winter 2027 · AniList", TriggeredBy: by},
+	}}, nil
 }
 
 func (s *stubService) Trigger(_ context.Context, req scrape_jobs.TriggerRequest, by string) (*scrape_jobs.Run, error) {
@@ -31,6 +42,14 @@ func (s *stubService) Trigger(_ context.Context, req scrape_jobs.TriggerRequest,
 		return nil, s.triggerErr
 	}
 	return &scrape_jobs.Run{Name: "scrape-manga-1", Summary: "All manga", TriggeredBy: by, Status: scrape_jobs.StatusPending}, nil
+}
+
+func (s *stubService) Preview(_ context.Context, req scrape_jobs.ScrapeRequest) ([]scrape_jobs.PlannedRun, error) {
+	s.requested = req
+	if s.triggerErr != nil {
+		return nil, s.triggerErr
+	}
+	return []scrape_jobs.PlannedRun{{Source: "anilist", Summary: "Anime · Winter 2027 · AniList", Command: []string{"anime-scraper", "sync"}}}, nil
 }
 
 func (s *stubService) List(context.Context, int) ([]scrape_jobs.Run, error) {
@@ -101,6 +120,74 @@ func TestTriggerErrorsMapToStatusCodes(t *testing.T) {
 func TestTriggerRejectsUnknownFields(t *testing.T) {
 	rec := do(t, Router(&stubService{}, nil), "POST", "/", `{"kind":"manga","image":"evil:latest"}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestSourcesServesTheRegistry(t *testing.T) {
+	rec := do(t, Router(&stubService{}, nil), "GET", "/sources", "")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	var cat struct {
+		Media   []struct{ ID string }
+		Scopes  []struct{ ID string }
+		Sources []struct {
+			ID    string
+			Media []struct {
+				Media     string
+				Supported bool
+				Scopes    []struct {
+					Scope     string
+					Supported bool
+					Reason    string
+				}
+			}
+			Options []struct{ ID, Type string }
+		}
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &cat))
+	assert.Len(t, cat.Media, 2)
+	assert.Len(t, cat.Scopes, 6)
+	ids := []string{}
+	for _, s := range cat.Sources {
+		ids = append(ids, s.ID)
+	}
+	assert.Equal(t, []string{"mal", "anilist", "tvdb", "mangadex", "mangaupdates"}, ids)
+	season := cat.Sources[1].Media[1].Scopes[0]
+	assert.Equal(t, "season", season.Scope)
+	assert.False(t, season.Supported, "AniList manga has no season")
+	assert.NotEmpty(t, season.Reason)
+}
+
+func TestRequestStartsAndReturnsTheGroup(t *testing.T) {
+	svc := &stubService{}
+	rec := do(t, Router(svc, nil), "POST", "/requests",
+		`{"media":"anime","scope":{"type":"season","season":"WINTER","year":2027},"sources":[{"id":"anilist","options":{"dryRun":true}}]}`,
+		"X-Forwarded-Email", "me@weeb.vip")
+	assert.Equal(t, http.StatusCreated, rec.Code)
+	assert.Equal(t, "me@weeb.vip", svc.by)
+	assert.Equal(t, scrape_jobs.TitlesSeason, svc.requested.Scope.Type)
+	assert.JSONEq(t, `true`, string(svc.requested.Sources[0].Options["dryRun"]))
+	var res scrape_jobs.RequestResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+	assert.Equal(t, "req-1", res.ID)
+	assert.Equal(t, "req-1", res.Runs[0].Request)
+}
+
+func TestPreviewStartsNothing(t *testing.T) {
+	svc := &stubService{}
+	rec := do(t, Router(svc, nil), "POST", "/requests/preview",
+		`{"media":"anime","scope":{"type":"season","season":"WINTER","year":2027},"sources":[{"id":"anilist"}]}`)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"runs":[{"source":"anilist","kind":"","summary":"Anime · Winter 2027 · AniList","command":["anime-scraper","sync"],"exclusive":false}]}`, rec.Body.String())
+	rec = do(t, Router(&stubService{triggerErr: scrape_jobs.ErrInvalidTrigger}, nil), "POST", "/requests/preview", `{}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestRequestErrors(t *testing.T) {
+	rec := do(t, Router(&stubService{}, nil), "POST", "/requests", `{"media":"anime","kind":"x"}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, "unknown fields refused")
+	rec = do(t, Router(&stubService{triggerErr: scrape_jobs.ErrInvalidTrigger}, nil), "POST", "/requests", `{}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = do(t, Router(&stubService{triggerErr: scrape_jobs.ErrBusy}, nil), "POST", "/requests", `{}`)
+	assert.Equal(t, http.StatusConflict, rec.Code)
 }
 
 func TestListReturnsAnEmptyArray(t *testing.T) {

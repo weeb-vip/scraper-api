@@ -23,6 +23,8 @@ const (
 	labelRun  = "weeb.vip/scrape-run"
 	labelKind = "weeb.vip/scrape-kind"
 	labelBase = "weeb.vip/scrape-base"
+	// labelRequest ties together the runs one scrape request started.
+	labelRequest = "weeb.vip/scrape-request"
 	// labelPod marks a scrape's pod, so two of them can be kept off the same
 	// node. The scheduled CronJobs' pods carry it too (weeb-argocd).
 	labelPod        = "weeb.vip/scrape-pod"
@@ -67,10 +69,13 @@ const (
 // Run is one execution of a scrape: a Job started from the admin panel, or
 // one the CronJobs started on schedule.
 type Run struct {
-	Name        string     `json:"name"`
-	Kind        string     `json:"kind"`
-	Summary     string     `json:"summary"`
-	CronJob     string     `json:"cronJob"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Summary string `json:"summary"`
+	CronJob string `json:"cronJob"`
+	// Request is the scrape request that started this run with others,
+	// when it was started by one.
+	Request     string     `json:"request,omitempty"`
 	Scheduled   bool       `json:"scheduled"`
 	TriggeredBy string     `json:"triggeredBy,omitempty"`
 	Status      Status     `json:"status"`
@@ -144,6 +149,11 @@ type LogOptions struct {
 // ScrapeJobServiceImpl starts scrapes as Kubernetes Jobs and reports on them.
 type ScrapeJobServiceImpl interface {
 	Trigger(ctx context.Context, req TriggerRequest, triggeredBy string) (*Run, error)
+	// Request starts one run per source of a uniform scrape request.
+	Request(ctx context.Context, req ScrapeRequest, triggeredBy string) (*RequestResult, error)
+	// Preview validates a scrape request and says what it would start,
+	// without starting anything.
+	Preview(ctx context.Context, req ScrapeRequest) ([]PlannedRun, error)
 	List(ctx context.Context, limit int) ([]Run, error)
 	Get(ctx context.Context, name string) (*Run, error)
 	Cancel(ctx context.Context, name string) error
@@ -209,6 +219,116 @@ func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, trig
 	return &run, nil
 }
 
+// RequestResult is the runs one scrape request started, in source order.
+type RequestResult struct {
+	ID   string `json:"id"`
+	Runs []Run  `json:"runs"`
+}
+
+// Request validates req against the source registry and starts one Job per
+// source, all labelled with one request id. Every Job is built and every
+// busy check made before the first is created, so a request that cannot
+// start as a whole starts nothing.
+func (s *ScrapeJobService) Request(ctx context.Context, req ScrapeRequest, triggeredBy string) (*RequestResult, error) {
+	plans, jobs, err := s.planJobs(ctx, req, triggeredBy)
+	if err != nil {
+		return nil, err
+	}
+	id := s.requestID()
+	for _, job := range jobs {
+		job.Labels[labelRequest] = id
+		job.Spec.Template.Labels[labelRequest] = id
+	}
+	if !req.Force {
+		for _, plan := range plans {
+			if err := s.checkNotBusy(ctx, plan); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	result := &RequestResult{ID: id, Runs: make([]Run, 0, len(jobs))}
+	for _, job := range jobs {
+		created, err := s.client.BatchV1().Jobs(s.namespace).Create(ctx, job, metav1.CreateOptions{})
+		if err != nil {
+			started := make([]string, len(result.Runs))
+			for i, r := range result.Runs {
+				started[i] = r.Name
+			}
+			return nil, fmt.Errorf("creating Job (request %s, already started: %s): %w", id, strings.Join(started, ", "), err)
+		}
+		result.Runs = append(result.Runs, s.toRun(*created, nil))
+	}
+	return result, nil
+}
+
+// PlannedRun is one run a scrape request would start.
+type PlannedRun struct {
+	Source  string `json:"source"`
+	Kind    string `json:"kind"`
+	Summary string `json:"summary"`
+	// Command is the container's command line, as the run list shows it.
+	Command []string `json:"command"`
+	// Note says what the run does and how long it takes.
+	Note string `json:"note,omitempty"`
+	// Exclusive runs wait for any other MAL scrape.
+	Exclusive bool `json:"exclusive"`
+}
+
+// Preview plans req exactly as Request would, from the same CronJobs, and
+// returns the runs without creating them.
+func (s *ScrapeJobService) Preview(ctx context.Context, req ScrapeRequest) ([]PlannedRun, error) {
+	plans, jobs, err := s.planJobs(ctx, req, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PlannedRun, len(plans))
+	for i, plan := range plans {
+		c := jobs[i].Spec.Template.Spec.Containers[0]
+		out[i] = PlannedRun{
+			Source:    plan.Source,
+			Kind:      string(plan.Kind),
+			Summary:   plan.Summary,
+			Command:   append(append([]string{}, c.Command...), c.Args...),
+			Note:      plan.Note,
+			Exclusive: plan.Scraper,
+		}
+	}
+	return out, nil
+}
+
+// planJobs validates req and builds its Jobs, without creating them.
+func (s *ScrapeJobService) planJobs(ctx context.Context, req ScrapeRequest, triggeredBy string) ([]JobPlan, []*batchv1.Job, error) {
+	plans, err := s.catalogue.PlanRequest(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	crons := map[string]*batchv1.CronJob{}
+	jobs := make([]*batchv1.Job, 0, len(plans))
+	for _, plan := range plans {
+		cron, ok := crons[plan.BaseCronJob]
+		if !ok {
+			cron, err = s.client.BatchV1().CronJobs(s.namespace).Get(ctx, plan.BaseCronJob, metav1.GetOptions{})
+			if err != nil {
+				return nil, nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
+			}
+			crons[plan.BaseCronJob] = cron
+		}
+		job, err := s.buildJob(cron, plan, triggeredBy, s.jobName(plan.Kind))
+		if err != nil {
+			return nil, nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return plans, jobs, nil
+}
+
+func (s *ScrapeJobService) requestID() string {
+	suffix := make([]byte, 3)
+	_, _ = rand.Read(suffix)
+	return fmt.Sprintf("req-%s-%s", s.now().UTC().Format("20060102-150405"), hex.EncodeToString(suffix))
+}
+
 // buildJob copies the CronJob's job template, the way `kubectl create job
 // --from=cronjob/...` does, then swaps in the plan's command.
 func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, triggeredBy, name string) (*batchv1.Job, error) {
@@ -220,9 +340,15 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 	switch c := &spec.Template.Spec.Containers[0]; {
 	case plan.ScraperCLI:
 		if plan.GoOnly && !isGoScraper(c.Image) {
-			return nil, invalid("CronJob %s runs the Node scraper (%s), which has no AniList sync: switch it to the anime-scraper-go image first", cron.Name, c.Image)
+			return nil, invalid("CronJob %s runs the Node scraper (%s), which has no %s sync: switch it to the anime-scraper-go image first", cron.Name, c.Image, plan.Kind)
 		}
-		c.Command, c.Args = scraperCommand(c.Image, plan.Args)
+		if len(plan.Steps) > 0 {
+			c.Command, c.Args = scraperScript(c.Image, plan.Steps)
+		} else {
+			c.Command, c.Args = scraperCommand(c.Image, plan.Args)
+		}
+	case plan.ExtraArgs != nil:
+		c.Args = append(append([]string{}, c.Args...), plan.ExtraArgs...)
 	case plan.Command != nil:
 		c.Command = plan.Command
 		c.Args = plan.Args
@@ -317,11 +443,20 @@ func (s *ScrapeJobService) jobName(kind Kind) string {
 	return fmt.Sprintf("scrape-%s-%s-%s", kind, s.now().UTC().Format("20060102-150405"), hex.EncodeToString(suffix))
 }
 
-// checkNotBusy refuses a second MAL scrape, and a second AniList sync: two
-// syncs would each spend the whole AniList request budget.
+// apiSyncs are the kinds that call a source's API rather than load MAL
+// pages, with the name their busy error uses.
+var apiSyncs = map[Kind]string{
+	KindTVDB:         "TheTVDB",
+	KindAniList:      "AniList",
+	KindMangaDex:     "MangaDex",
+	KindMangaUpdates: "MangaUpdates",
+}
+
+// checkNotBusy refuses a second MAL scrape, and a second sync from the same
+// API: two syncs would each spend the whole of that API's request budget
+// (MangaDex bans IPs that keep going through 429s).
 func (s *ScrapeJobService) checkNotBusy(ctx context.Context, plan JobPlan) error {
-	switch {
-	case plan.Scraper:
+	if plan.Scraper {
 		active, err := s.activeJob(ctx, s.isScraperJob)
 		if err != nil {
 			return err
@@ -329,20 +464,26 @@ func (s *ScrapeJobService) checkNotBusy(ctx context.Context, plan JobPlan) error
 		if active != "" {
 			return fmt.Errorf("%w: %s", ErrBusy, active)
 		}
-	case plan.Kind == KindAniList:
-		active, err := s.activeJob(ctx, isAniListJob)
+		return nil
+	}
+	if name, ok := apiSyncs[plan.Kind]; ok {
+		// A sync with a CronJob of its own (TheTVDB) also waits for that
+		// CronJob's runs, scheduled or started as-is.
+		own := plan.BaseCronJob != s.catalogue.ScraperCronJob
+		active, err := s.activeJob(ctx, func(job batchv1.Job) bool {
+			if job.Labels[labelRun] == "true" && Kind(job.Labels[labelKind]) == plan.Kind {
+				return true
+			}
+			return own && (job.Labels[labelBase] == plan.BaseCronJob || owningCronJob(job) == plan.BaseCronJob)
+		})
 		if err != nil {
 			return err
 		}
 		if active != "" {
-			return fmt.Errorf("%w: AniList sync %s", ErrBusy, active)
+			return fmt.Errorf("%w: %s sync %s", ErrBusy, name, active)
 		}
 	}
 	return nil
-}
-
-func isAniListJob(job batchv1.Job) bool {
-	return job.Labels[labelRun] == "true" && Kind(job.Labels[labelKind]) == KindAniList
 }
 
 // activeJob returns the name of an unfinished Job that match picks, or "".
@@ -365,7 +506,7 @@ func (s *ScrapeJobService) activeJob(ctx context.Context, match func(batchv1.Job
 func (s *ScrapeJobService) isScraperJob(job batchv1.Job) bool {
 	if job.Labels[labelRun] == "true" {
 		kind := Kind(job.Labels[labelKind])
-		if kind == KindAniList {
+		if _, api := apiSyncs[kind]; api {
 			return false // an API client: it does not load MAL pages
 		}
 		if kind != KindCronJob {
@@ -615,6 +756,7 @@ func (s *ScrapeJobService) toRun(job batchv1.Job, pod *corev1.Pod) Run {
 		Kind:        job.Labels[labelKind],
 		Summary:     job.Annotations[annoSummary],
 		CronJob:     job.Labels[labelBase],
+		Request:     job.Labels[labelRequest],
 		TriggeredBy: job.Annotations[annoTriggeredBy],
 		CreatedAt:   job.CreationTimestamp.Time,
 		Status:      StatusPending,
