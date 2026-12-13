@@ -89,3 +89,14 @@ func TestConcurrencyOf(t *testing.T) {
 	assert.Equal(t, 1, concurrencyOf("sh -c whatever"))
 	assert.Equal(t, 1, concurrencyOf("main.js --limit 50"))
 }
+
+func TestRetrySkipsAniListTitles(t *testing.T) {
+	plan := PlanRetry("scrape-anilist-1", []repo.ScrapeRunItem{
+		failedItem("anilist:5114", "anilist", "https://anilist.co/anime/5114", `{"type":"anilist","id":"5114","kind":"anime"}`),
+	}, 1)
+	assert.Equal(t, 0, plan.Retrying)
+	require.Len(t, plan.Skipped, 1)
+	assert.Equal(t, "anilist", plan.Skipped[0].Kind)
+	assert.Contains(t, plan.Skipped[0].Reason, "starting another AniList sync")
+	assert.True(t, validKind("anilist"), "a sync's items can be filtered by kind")
+}

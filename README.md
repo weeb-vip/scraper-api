@@ -56,13 +56,19 @@ scrapes and watch them. Each scrape is a Kubernetes Job copied from a CronJob
 | Method | Path | |
 |---|---|---|
 | `GET` | `/api/scrapes/` | recent runs, manual and scheduled |
-| `POST` | `/api/scrapes/` | start one (`kind`: `seasonal`, `year`, `anime`, `manga`, `collect`, `cronjob`) |
+| `POST` | `/api/scrapes/` | start one (`kind`: `seasonal`, `year`, `anime`, `manga`, `collect`, `items`, `anilist`, `cronjob`) |
 | `GET` | `/api/scrapes/{name}` | one run |
 | `DELETE` | `/api/scrapes/{name}` | cancel (deletes the Job) |
 | `GET` | `/api/scrapes/{name}/logs?follow=1&tail=1000` | logs as server-sent events: `status`, `log`, then `end` |
 
 Only one MAL scrape runs at a time; a second gets `409` unless the request sets
-`"force": true`. The routes have no auth of their own: they are reached only
+`"force": true`. The same goes for AniList syncs (`kind: anilist`), which
+share AniList's request budget but not MAL's, so a sync and a MAL scrape can
+run together. An AniList sync runs the Go scraper's `sync anilist` (`mode`
+`season` with `season`/`year`, `ids` with `titles`, or `updated` with
+`updatedSince` such as `7d`; `target` anime or manga; `dryRun`; `limit`). It
+is refused with `400` while the scraper CronJob still runs the Node image,
+which has no AniList sync. The routes have no auth of their own: they are reached only
 through the admin panel's oauth2-proxy. The public gateway forwards nothing but
 `/graphql`. In the cluster the pod's service account needs a Role allowing it to
 get CronJobs, create/get/list/delete Jobs, and get/list pods and `pods/log`.

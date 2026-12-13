@@ -63,7 +63,7 @@ func PlanRetry(run string, failed []repo.ScrapeRunItem, concurrency int) RetryPl
 	for _, item := range failed {
 		switch {
 		case !retryKinds[item.Kind]:
-			plan.Skipped = append(plan.Skipped, SkippedItem{item.ID, item.Kind, item.Label, "a " + kindNoun(item.Kind, 1) + " is re-run by starting the scrape again"})
+			plan.Skipped = append(plan.Skipped, SkippedItem{item.ID, item.Kind, item.Label, notRetried(item.Kind)})
 		case item.URL == "":
 			plan.Skipped = append(plan.Skipped, SkippedItem{item.ID, item.Kind, item.Label, "no URL was recorded for it"})
 		case len(take) >= MaxRetryItems:
@@ -162,6 +162,15 @@ var kindNouns = map[string][2]string{
 	"manga":      {"manga", "manga"},
 	"manga_cast": {"manga cast list", "manga cast lists"},
 	"listing":    {"listing page", "listing pages"},
+	"anilist":    {"AniList title", "AniList titles"},
+}
+
+// notRetried says why an item of kind is not in a retry.
+func notRetried(kind string) string {
+	if kind == "anilist" {
+		return "an AniList title is synced again by starting another AniList sync"
+	}
+	return "a " + kindNoun(kind, 1) + " is re-run by starting the scrape again"
 }
 
 func kindNoun(kind string, n int) string {

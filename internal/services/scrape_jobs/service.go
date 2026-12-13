@@ -174,22 +174,12 @@ func NewScrapeJobService(client kubernetes.Interface, namespace string, catalogu
 	}
 }
 
-// Trigger validates req, refuses to start a second MAL scrape unless forced,
-// and creates the Job.
+// Trigger validates req, refuses to start a second MAL scrape or AniList sync
+// unless forced, and creates the Job.
 func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, triggeredBy string) (*Run, error) {
 	plan, err := s.catalogue.Plan(req)
 	if err != nil {
 		return nil, err
-	}
-
-	if plan.Scraper && !req.Force {
-		active, err := s.activeScraper(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if active != "" {
-			return nil, fmt.Errorf("%w: %s", ErrBusy, active)
-		}
 	}
 
 	cron, err := s.client.BatchV1().CronJobs(s.namespace).Get(ctx, plan.BaseCronJob, metav1.GetOptions{})
@@ -197,9 +187,17 @@ func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, trig
 		return nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
 	}
 
+	// Built before the busy check, so a run this CronJob cannot do is refused
+	// as such rather than offered a "start anyway".
 	job, err := s.buildJob(cron, plan, triggeredBy, s.jobName(plan.Kind))
 	if err != nil {
 		return nil, err
+	}
+
+	if !req.Force {
+		if err := s.checkNotBusy(ctx, plan); err != nil {
+			return nil, err
+		}
 	}
 
 	created, err := s.client.BatchV1().Jobs(s.namespace).Create(ctx, job, metav1.CreateOptions{})
@@ -221,6 +219,9 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 
 	switch c := &spec.Template.Spec.Containers[0]; {
 	case plan.ScraperCLI:
+		if plan.GoOnly && !isGoScraper(c.Image) {
+			return nil, invalid("CronJob %s runs the Node scraper (%s), which has no AniList sync: switch it to the anime-scraper-go image first", cron.Name, c.Image)
+		}
 		c.Command, c.Args = scraperCommand(c.Image, plan.Args)
 	case plan.Command != nil:
 		c.Command = plan.Command
@@ -316,14 +317,42 @@ func (s *ScrapeJobService) jobName(kind Kind) string {
 	return fmt.Sprintf("scrape-%s-%s-%s", kind, s.now().UTC().Format("20060102-150405"), hex.EncodeToString(suffix))
 }
 
-// activeScraper returns the name of a running MAL scrape, or "".
-func (s *ScrapeJobService) activeScraper(ctx context.Context) (string, error) {
+// checkNotBusy refuses a second MAL scrape, and a second AniList sync: two
+// syncs would each spend the whole AniList request budget.
+func (s *ScrapeJobService) checkNotBusy(ctx context.Context, plan JobPlan) error {
+	switch {
+	case plan.Scraper:
+		active, err := s.activeJob(ctx, s.isScraperJob)
+		if err != nil {
+			return err
+		}
+		if active != "" {
+			return fmt.Errorf("%w: %s", ErrBusy, active)
+		}
+	case plan.Kind == KindAniList:
+		active, err := s.activeJob(ctx, isAniListJob)
+		if err != nil {
+			return err
+		}
+		if active != "" {
+			return fmt.Errorf("%w: AniList sync %s", ErrBusy, active)
+		}
+	}
+	return nil
+}
+
+func isAniListJob(job batchv1.Job) bool {
+	return job.Labels[labelRun] == "true" && Kind(job.Labels[labelKind]) == KindAniList
+}
+
+// activeJob returns the name of an unfinished Job that match picks, or "".
+func (s *ScrapeJobService) activeJob(ctx context.Context, match func(batchv1.Job) bool) (string, error) {
 	jobs, err := s.client.BatchV1().Jobs(s.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", fmt.Errorf("listing Jobs: %w", err)
 	}
 	for _, job := range jobs.Items {
-		if !s.isScraperJob(job) {
+		if !match(job) {
 			continue
 		}
 		if finished, _ := jobFinished(job); !finished {
@@ -336,6 +365,9 @@ func (s *ScrapeJobService) activeScraper(ctx context.Context) (string, error) {
 func (s *ScrapeJobService) isScraperJob(job batchv1.Job) bool {
 	if job.Labels[labelRun] == "true" {
 		kind := Kind(job.Labels[labelKind])
+		if kind == KindAniList {
+			return false // an API client: it does not load MAL pages
+		}
 		if kind != KindCronJob {
 			return true
 		}

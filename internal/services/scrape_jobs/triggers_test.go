@@ -256,3 +256,122 @@ func TestNodeScraperGetsNoMangaData(t *testing.T) {
 	_, full = scraperCommand("harbor.floret.dev/weeb-vip/anime_scraper:1.26.1", anime)
 	assert.Equal(t, append([]string{"/usr/src/app/main.js"}, anime...), full)
 }
+
+func TestPlanAniList(t *testing.T) {
+	tests := []struct {
+		name    string
+		req     TriggerRequest
+		args    []string
+		summary string
+	}{
+		{
+			name:    "a season's anime, target defaults to anime",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "winter", Year: 2027},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--season", "WINTER_2027"},
+			summary: "AniList · Winter 2027 anime",
+		},
+		{
+			name:    "a season, dry run, capped",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Target: "anime", Season: "FALL", Year: 2026, DryRun: true, Limit: 20},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--season", "FALL_2026", "--limit", "20", "--dry-run"},
+			summary: "AniList · Fall 2026 anime · at most 20 (dry run)",
+		},
+		{
+			name: "chosen manga: ids and URLs, de-duplicated",
+			req: TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Target: "manga", Titles: []string{
+				"30002", " https://anilist.co/manga/30013/One-Piece/ ", "", "30002", "https://anilist.co/manga/30013",
+			}},
+			args:    []string{"sync", "anilist", "--kind", "manga", "--ids", "30002,30013"},
+			summary: "AniList · 2 manga titles",
+		},
+		{
+			name:    "one anime",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"5114"}},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--ids", "5114"},
+			summary: "AniList · 1 anime title",
+		},
+		{
+			name:    "updated recently, manga",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, Target: "manga", UpdatedSince: "7D"},
+			args:    []string{"sync", "anilist", "--kind", "manga", "--updated-since", "7d"},
+			summary: "AniList · updated in the last 7 days · manga",
+		},
+		{
+			name:    "updated in hours",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "1h", DryRun: true},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--updated-since", "1h", "--dry-run"},
+			summary: "AniList · updated in the last 1 hour · anime (dry run)",
+		},
+		{
+			name:    "concurrency and data are ignored",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "1d", Concurrency: 3, Data: []string{"main"}},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--updated-since", "1d"},
+			summary: "AniList · updated in the last 1 day · anime",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := testCatalogue().Plan(tt.req)
+			require.NoError(t, err)
+			assert.Equal(t, KindAniList, plan.Kind)
+			assert.Equal(t, "anime-scraper", plan.BaseCronJob)
+			assert.True(t, plan.ScraperCLI)
+			assert.True(t, plan.GoOnly)
+			assert.False(t, plan.Scraper, "an AniList sync does not crawl MAL")
+			assert.Equal(t, tt.args, plan.Args)
+			assert.Equal(t, tt.summary, plan.Summary)
+		})
+	}
+}
+
+func TestPlanAniListRejectsBadInput(t *testing.T) {
+	ids := make([]string, maxTitles+1)
+	for i := range ids {
+		ids[i] = strconv.Itoa(i + 1)
+	}
+	tests := []struct {
+		name string
+		req  TriggerRequest
+	}{
+		{"no mode", TriggerRequest{Kind: KindAniList}},
+		{"bad mode", TriggerRequest{Kind: KindAniList, Mode: "all"}},
+		{"bad target", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Target: "novel", Titles: []string{"1"}}},
+		{"manga season", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Target: "manga", Season: "WINTER", Year: 2027}},
+		{"bad season", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "AUTUMN", Year: 2027}},
+		{"season as WINTER_2027", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "WINTER_2027"}},
+		{"year too far ahead", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "WINTER", Year: 2029}},
+		{"no ids", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{" ", ""}}},
+		{"id zero", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"000"}}},
+		{"id not a number", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"12a"}}},
+		{"negative id", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"-5"}}},
+		{"id too long", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"1234567890"}}},
+		{"MAL URL", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"https://myanimelist.net/anime/1"}}},
+		{"manga URL for anime", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"https://anilist.co/manga/2"}}},
+		{"look-alike host", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"https://anilist.co.evil/anime/2"}}},
+		{"option smuggled as id", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"--endpoint=http://x"}}},
+		{"too many ids", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: ids}},
+		{"no window", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated}},
+		{"window without unit", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "7"}},
+		{"window in weeks", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "2w"}},
+		{"window zero", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "0d"}},
+		{"window too long", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "366d"}},
+		{"window too many hours", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "8761h"}},
+		{"window as a date", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "2026-12-01"}},
+		{"negative limit", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "7d", Limit: -1}},
+		{"limit too high", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "7d", Limit: maxSyncLimit + 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := testCatalogue().Plan(tt.req)
+			assert.True(t, errors.Is(err, ErrInvalidTrigger), "got %v", err)
+		})
+	}
+}
+
+func TestIsGoScraper(t *testing.T) {
+	assert.True(t, isGoScraper("harbor.floret.dev/weeb-vip/anime-scraper-go:1.0.0"))
+	assert.True(t, isGoScraper("anime-scraper-go@sha256:abc"))
+	assert.True(t, isGoScraper("localhost:5000/anime-scraper-go"))
+	assert.False(t, isGoScraper("harbor.floret.dev/weeb-vip/anime_scraper:1.25.0"))
+	assert.False(t, isGoScraper("harbor.floret.dev/anime-scraper-go/anime_scraper:1"))
+}

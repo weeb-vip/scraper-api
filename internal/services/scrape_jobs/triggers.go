@@ -31,6 +31,21 @@ const (
 	// lists, characters, voice actors, manga -- with the data they were first
 	// queued with: the retry of a run's failed items (scraper `items`).
 	KindItems Kind = "items"
+	// KindAniList syncs titles from AniList's API into the catalogue (the Go
+	// scraper's `sync anilist`); it does not touch MAL.
+	KindAniList Kind = "anilist"
+)
+
+// AniListMode is which titles an AniList sync fetches.
+type AniListMode string
+
+const (
+	// AniListSeason syncs one season's anime.
+	AniListSeason AniListMode = "season"
+	// AniListIDs syncs chosen AniList ids.
+	AniListIDs AniListMode = "ids"
+	// AniListUpdated syncs what AniList changed in a recent window.
+	AniListUpdated AniListMode = "updated"
 )
 
 // Scope narrows an anime or manga re-scrape.
@@ -61,6 +76,10 @@ const (
 	maxConcurrency = 5
 	maxDays        = 365
 	maxMangaPages  = 1700
+	// maxSyncLimit caps an AniList sync's --limit: at 25 requests a minute
+	// and 50 titles a page, even this many takes an hour or so.
+	maxSyncLimit = 50000
+	maxSyncHours = maxDays * 24
 )
 
 // ErrInvalidTrigger wraps every validation failure, so the HTTP layer can tell
@@ -104,6 +123,17 @@ type TriggerRequest struct {
 	// run's summary line.
 	RetryOf string `json:"retryOf,omitempty"`
 
+	// anilist: which titles (season, ids or updated). season uses Season and
+	// Year; ids uses Titles (AniList ids or URLs); updated uses UpdatedSince.
+	// Target is anime or manga (empty = anime).
+	Mode AniListMode `json:"mode,omitempty"`
+	// anilist updated: a window back from now, "7d" or "12h".
+	UpdatedSince string `json:"updatedSince,omitempty"`
+	// anilist: fetch and map but write nothing; the plan goes to the log.
+	DryRun bool `json:"dryRun,omitempty"`
+	// anilist: sync at most this many titles (0 = no cap).
+	Limit int `json:"limit,omitempty"`
+
 	// Puppeteer concurrency; defaults to 1, which is what the scheduled
 	// jobs use to stay under MAL's rate limit.
 	Concurrency int `json:"concurrency,omitempty"`
@@ -129,6 +159,9 @@ type JobPlan struct {
 	Summary string
 	// Scraper marks a run that crawls MAL, which only one should do at a time.
 	Scraper bool
+	// GoOnly: Args exist only in the Go scraper's CLI, so the run is refused
+	// when the CronJob's image is the Node scraper.
+	GoOnly bool
 }
 
 // Catalogue holds the CronJob names triggers are built on.
@@ -174,6 +207,8 @@ func (c Catalogue) plan(req TriggerRequest) (JobPlan, error) {
 		return c.planCollect(req)
 	case KindCronJob:
 		return c.planCronJob(req)
+	case KindAniList:
+		return c.planAniList(req)
 	default:
 		return JobPlan{}, invalid("unknown kind %q", req.Kind)
 	}
@@ -321,6 +356,139 @@ func (c Catalogue) planCollect(req TriggerRequest) (JobPlan, error) {
 	default:
 		return JobPlan{}, invalid("target must be anime or manga")
 	}
+}
+
+var (
+	aniListIDPattern  = regexp.MustCompile(`^\d{1,9}$`)
+	aniListURLPattern = regexp.MustCompile(`^https?://(?:www\.)?anilist\.co/(anime|manga)/(\d{1,9})(?:[/?#].*)?$`)
+	windowPattern     = regexp.MustCompile(`^(\d{1,4})([dh])$`)
+)
+
+// planAniList runs the Go scraper's `sync anilist`: one season's anime,
+// chosen AniList titles, or what AniList changed recently.
+func (c Catalogue) planAniList(req TriggerRequest) (JobPlan, error) {
+	media := strings.ToLower(strings.TrimSpace(req.Target))
+	if media == "" {
+		media = "anime"
+	}
+	if media != "anime" && media != "manga" {
+		return JobPlan{}, invalid("target must be anime or manga")
+	}
+	if req.Limit < 0 || req.Limit > maxSyncLimit {
+		return JobPlan{}, invalid("limit must be between 0 and %d", maxSyncLimit)
+	}
+	args := []string{"sync", "anilist", "--kind", media}
+	var summary string
+
+	switch req.Mode {
+	case AniListSeason:
+		if media != "anime" {
+			return JobPlan{}, invalid("a season sync is for anime only")
+		}
+		season := strings.ToUpper(strings.TrimSpace(req.Season))
+		if !seasons[season] {
+			return JobPlan{}, invalid("season must be one of WINTER, SPRING, SUMMER, FALL")
+		}
+		if err := c.checkYear(req.Year); err != nil {
+			return JobPlan{}, err
+		}
+		args = append(args, "--season", fmt.Sprintf("%s_%d", season, req.Year))
+		summary = fmt.Sprintf("%s %d anime", season[:1]+strings.ToLower(season[1:]), req.Year)
+	case AniListIDs:
+		ids, err := aniListIDs(media, req.Titles)
+		if err != nil {
+			return JobPlan{}, err
+		}
+		args = append(args, "--ids", strings.Join(ids, ","))
+		noun := "title"
+		if len(ids) != 1 {
+			noun = "titles"
+		}
+		summary = fmt.Sprintf("%d %s %s", len(ids), media, noun)
+	case AniListUpdated:
+		window, text, err := syncWindow(req.UpdatedSince)
+		if err != nil {
+			return JobPlan{}, err
+		}
+		args = append(args, "--updated-since", window)
+		summary = "updated in " + text + " · " + media
+	default:
+		return JobPlan{}, invalid("mode must be season, ids or updated")
+	}
+
+	if req.Limit > 0 {
+		args = append(args, "--limit", strconv.Itoa(req.Limit))
+		summary += fmt.Sprintf(" · at most %d", req.Limit)
+	}
+	if req.DryRun {
+		args = append(args, "--dry-run")
+		summary += " (dry run)"
+	}
+	return JobPlan{
+		Kind:        KindAniList,
+		BaseCronJob: c.ScraperCronJob,
+		ScraperCLI:  true,
+		Args:        args,
+		Summary:     "AniList · " + summary,
+		GoOnly:      true,
+	}, nil
+}
+
+// aniListIDs turns pasted AniList ids or URLs into ids, refusing anything
+// else, and URLs of the other kind.
+func aniListIDs(media string, titles []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range titles {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		id := t
+		if !aniListIDPattern.MatchString(t) {
+			m := aniListURLPattern.FindStringSubmatch(t)
+			if m == nil || m[1] != media {
+				return nil, invalid("%q is not an AniList %s id or URL", t, media)
+			}
+			id = m[2]
+		}
+		id = strings.TrimLeft(id, "0")
+		if id == "" {
+			return nil, invalid("%q is not an AniList %s id", t, media)
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, invalid("ids needs at least one AniList %s id", media)
+	}
+	if len(out) > maxTitles {
+		return nil, invalid("at most %d ids per run", maxTitles)
+	}
+	return out, nil
+}
+
+// syncWindow checks an updated-since window ("7d", "12h") and returns it as
+// the flag value and as words for the summary.
+func syncWindow(raw string) (flag, text string, err error) {
+	m := windowPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(raw)))
+	if m == nil {
+		return "", "", invalid("updatedSince must be a window like 7d or 12h")
+	}
+	n, _ := strconv.Atoi(m[1])
+	unit := "day"
+	if m[2] == "h" {
+		unit = "hour"
+	}
+	if n < 1 || (unit == "day" && n > maxDays) || (unit == "hour" && n > maxSyncHours) {
+		return "", "", invalid("updatedSince must be between 1h and %dd", maxDays)
+	}
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d%s", n, m[2]), fmt.Sprintf("the last %d %s", n, unit), nil
 }
 
 // itemKinds are what the scraper's `items` command can run on its own, with
@@ -587,11 +755,8 @@ func invalid(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidTrigger, fmt.Sprintf(format, a...))
 }
 
-// scraperCommand is how a container running image starts the scraper CLI with
-// args: the Go port's binary (under tini, which reaps Chromium's children), or
-// node with the Node scraper's script. The Node scraper's `scrape manga` has
-// no --data, so it is dropped there: that run scrapes characters too.
-func scraperCommand(image string, args []string) (command, fullArgs []string) {
+// isGoScraper is true when image is the Go port's.
+func isGoScraper(image string) bool {
 	name := image
 	if i := strings.LastIndex(name, "@"); i >= 0 {
 		name = name[:i]
@@ -599,7 +764,15 @@ func scraperCommand(image string, args []string) (command, fullArgs []string) {
 	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
 		name = name[:i]
 	}
-	if name[strings.LastIndex(name, "/")+1:] == goScraperImage {
+	return name[strings.LastIndex(name, "/")+1:] == goScraperImage
+}
+
+// scraperCommand is how a container running image starts the scraper CLI with
+// args: the Go port's binary (under tini, which reaps Chromium's children), or
+// node with the Node scraper's script. The Node scraper's `scrape manga` has
+// no --data, so it is dropped there: that run scrapes characters too.
+func scraperCommand(image string, args []string) (command, fullArgs []string) {
+	if isGoScraper(image) {
 		return []string{"/sbin/tini", "--", "anime-scraper"}, append([]string{}, args...)
 	}
 	return []string{"node"}, append([]string{nodeScraperEntrypoint}, nodeArgs(args)...)
