@@ -52,6 +52,7 @@ type MediaDef struct {
 type ScopeDef struct {
 	ID    TitleScope `json:"id"`
 	Label string     `json:"label"`
+	Help  string     `json:"help"`
 	// Fields the scope needs filled in: season, year, titles, since.
 	Fields []string `json:"fields"`
 }
@@ -59,12 +60,12 @@ type ScopeDef struct {
 var mediaDefs = []MediaDef{{MediaAnime, "Anime"}, {MediaManga, "Manga"}}
 
 var scopeDefs = []ScopeDef{
-	{TitlesSeason, "A season", []string{"season", "year"}},
-	{TitlesYear, "A year", []string{"year"}},
-	{TitlesIDs, "Specific titles", []string{"titles"}},
-	{TitlesUpdated, "Recently updated", []string{"since"}},
-	{TitlesCatalog, "Titles we have", nil},
-	{TitlesAll, "Everything", nil},
+	{TitlesSeason, "A season", "Every title airing that season.", []string{"season", "year"}},
+	{TitlesYear, "A year", "Every title that started that year.", []string{"year"}},
+	{TitlesIDs, "Specific titles", "Only the titles you paste.", []string{"titles"}},
+	{TitlesUpdated, "Recently updated", "Titles the source changed recently.", []string{"since"}},
+	{TitlesCatalog, "Titles we have", "Refresh every title already in our catalogue.", nil},
+	{TitlesAll, "Everything", "Walk the source's whole catalogue, adding what we don't have.", nil},
 }
 
 // Source is one registry entry: what it can do, and how.
