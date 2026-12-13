@@ -309,3 +309,50 @@ func TestTriggerTellsTheScraperItsRunName(t *testing.T) {
 	}
 	assert.Equal(t, []corev1.EnvVar{{Name: envRun, Value: run.Name}}, found)
 }
+
+func TestTriggerKeepsScrapesOnSeparateNodes(t *testing.T) {
+	cron := cronJob("anime-scraper", "node /usr/src/app/main.js scrape new")
+	// An affinity the template already has is kept alongside ours.
+	zone := corev1.PodAffinityTerm{
+		LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "other"}},
+		TopologyKey:   "topology.kubernetes.io/zone",
+	}
+	cron.Spec.JobTemplate.Spec.Template.Spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{zone},
+	}}
+	svc, client := newService(cron)
+	ctx := context.Background()
+
+	run, err := svc.Trigger(ctx, TriggerRequest{Kind: KindSeasonal, Season: "WINTER", Year: 2027}, "me")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	assert.Equal(t, "true", job.Spec.Template.Labels[labelPod])
+	terms := job.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	require.Len(t, terms, 2)
+	assert.Equal(t, zone, terms[0])
+	assert.Equal(t, corev1.LabelHostname, terms[1].TopologyKey)
+	assert.Equal(t, map[string]string{labelPod: "true"}, terms[1].LabelSelector.MatchLabels)
+
+	cronAfter, err := client.BatchV1().CronJobs(ns).Get(ctx, "anime-scraper", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Len(t, cronAfter.Spec.JobTemplate.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 1, "CronJob untouched")
+}
+
+func TestTriggerLeavesNonScraperJobsAnywhere(t *testing.T) {
+	svc, client := newService(cronJob("tvdb-sync", "./main sync"))
+	run, err := svc.Trigger(context.Background(), TriggerRequest{Kind: KindCronJob, CronJob: "tvdb-sync"}, "a")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(context.Background(), run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Nil(t, job.Spec.Template.Spec.Affinity)
+	assert.Empty(t, job.Spec.Template.Labels[labelPod])
+}
+
+func TestSpreadAcrossNodesDoesNotDuplicate(t *testing.T) {
+	spec := corev1.PodSpec{}
+	spreadAcrossNodes(&spec)
+	spreadAcrossNodes(&spec)
+	assert.Len(t, spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 1)
+}
