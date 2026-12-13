@@ -20,7 +20,6 @@ func testCatalogue() Catalogue {
 }
 
 func TestPlanBuildsScraperCommands(t *testing.T) {
-	entry := scraperEntrypoint
 	tests := []struct {
 		name    string
 		req     TriggerRequest
@@ -30,37 +29,37 @@ func TestPlanBuildsScraperCommands(t *testing.T) {
 		{
 			name:    "seasonal, lowercase season accepted",
 			req:     TriggerRequest{Kind: KindSeasonal, Season: "winter", Year: 2027},
-			args:    []string{entry, "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"},
+			args:    []string{"seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"},
 			summary: "Season WINTER_2027",
 		},
 		{
 			name:    "seasonal with data and concurrency",
 			req:     TriggerRequest{Kind: KindSeasonal, Season: "FALL", Year: 2026, Data: []string{"main", "Episodes", "main"}, Concurrency: 3},
-			args:    []string{entry, "seasonal", "--season", "FALL_2026", "--headless", "--limit", "3", "--data", "main,episodes"},
+			args:    []string{"seasonal", "--season", "FALL_2026", "--headless", "--limit", "3", "--data", "main,episodes"},
 			summary: "Season FALL_2026 (main, episodes)",
 		},
 		{
 			name:    "year",
 			req:     TriggerRequest{Kind: KindYear, Year: 2025},
-			args:    []string{entry, "year", "2025", "--headless", "--limit", "1"},
+			args:    []string{"year", "2025", "--headless", "--limit", "1"},
 			summary: "Year 2025",
 		},
 		{
 			name:    "all anime, titles only",
 			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeAll, Data: []string{"main"}},
-			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main"},
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main"},
 			summary: "All anime (main)",
 		},
 		{
 			name:    "new anime",
 			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeNew},
-			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new"},
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new"},
 			summary: "New anime",
 		},
 		{
 			name:    "anime added recently",
 			req:     TriggerRequest{Kind: KindAnime, Scope: ScopeNew, Days: 7},
-			args:    []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new", "--days", "7"},
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new", "--days", "7"},
 			summary: "Anime added in the last 7 days",
 		},
 		{
@@ -68,32 +67,32 @@ func TestPlanBuildsScraperCommands(t *testing.T) {
 			req: TriggerRequest{Kind: KindAnime, Scope: ScopeTitles, Data: []string{"characters"}, Titles: []string{
 				"https://myanimelist.net/anime/1/Cowboy_Bebop", " 5114 ", "", "https://www.myanimelist.net/anime/1",
 			}},
-			args: []string{entry, "scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "characters",
+			args: []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "characters",
 				"https://myanimelist.net/anime/1", "https://myanimelist.net/anime/5114"},
 			summary: "2 anime titles (characters)",
 		},
 		{
 			name:    "all manga",
 			req:     TriggerRequest{Kind: KindManga, Scope: ScopeAll},
-			args:    []string{entry, "scrape", "manga", "--headless", "--limit", "1"},
+			args:    []string{"scrape", "manga", "--headless", "--limit", "1"},
 			summary: "All manga",
 		},
 		{
 			name:    "one manga",
 			req:     TriggerRequest{Kind: KindManga, Scope: ScopeTitles, Titles: []string{"https://myanimelist.net/manga/2/Berserk"}},
-			args:    []string{entry, "scrape", "manga", "--headless", "--limit", "1", "https://myanimelist.net/manga/2"},
+			args:    []string{"scrape", "manga", "--headless", "--limit", "1", "https://myanimelist.net/manga/2"},
 			summary: "1 manga title",
 		},
 		{
 			name:    "collect anime links",
 			req:     TriggerRequest{Kind: KindCollect, Target: "anime"},
-			args:    []string{entry, "collect", "--site", "myanimelist", "--headless", "--limit", "1"},
+			args:    []string{"collect", "--site", "myanimelist", "--headless", "--limit", "1"},
 			summary: "Collect anime links",
 		},
 		{
 			name:    "collect manga links",
 			req:     TriggerRequest{Kind: KindCollect, Target: "manga", Pages: 20},
-			args:    []string{entry, "collect", "manga", "--headless", "--limit", "1", "--pages", "20"},
+			args:    []string{"collect", "manga", "--headless", "--limit", "1", "--pages", "20"},
 			summary: "Collect manga links (20 pages)",
 		},
 	}
@@ -102,7 +101,8 @@ func TestPlanBuildsScraperCommands(t *testing.T) {
 			plan, err := testCatalogue().Plan(tt.req)
 			require.NoError(t, err)
 			assert.Equal(t, "anime-scraper", plan.BaseCronJob)
-			assert.Equal(t, []string{"node"}, plan.Command)
+			assert.Nil(t, plan.Command, "the command comes from the CronJob's image")
+			assert.True(t, plan.ScraperCLI)
 			assert.Equal(t, tt.args, plan.Args)
 			assert.Equal(t, tt.summary, plan.Summary)
 			assert.True(t, plan.Scraper)
@@ -175,7 +175,7 @@ func TestPlanItems(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, KindItems, plan.Kind)
 	assert.True(t, plan.Scraper)
-	assert.Equal(t, []string{scraperEntrypoint, "items", "--headless", "--limit", "2", "--data", "main", person,
+	assert.Equal(t, []string{"items", "--headless", "--limit", "2", "--data", "main", person,
 		"https://myanimelist.net/character/11/Edward_Elric", "https://myanimelist.net/anime/1"}, plan.Args)
 	assert.Equal(t, "Retry of scrape-seasonal-20270104-140200-ab12: 1 anime, 1 character, 1 voice actor", plan.Summary)
 }
@@ -198,4 +198,28 @@ func TestPlanItemsRejectsBadInput(t *testing.T) {
 		_, err := c.Plan(req)
 		assert.ErrorIs(t, err, ErrInvalidTrigger, name)
 	}
+}
+
+func TestScraperCommandFollowsTheImage(t *testing.T) {
+	args := []string{"seasonal", "--season", "WINTER_2027"}
+	for _, image := range []string{
+		"harbor.floret.dev/weeb-vip/anime-scraper-go:1.0.0",
+		"harbor.floret.dev/weeb-vip/anime-scraper-go",
+		"localhost:5000/anime-scraper-go:latest",
+		"harbor.floret.dev/weeb-vip/anime-scraper-go@sha256:abc",
+	} {
+		cmd, full := scraperCommand(image, args)
+		assert.Equal(t, []string{"/sbin/tini", "--", "anime-scraper"}, cmd, image)
+		assert.Equal(t, args, full, image)
+	}
+	for _, image := range []string{
+		"harbor.floret.dev/weeb-vip/anime_scraper:1.26.1",
+		"localhost:5000/anime_scraper",
+		"harbor.floret.dev/weeb-vip/not-anime-scraper-go:1.0.0",
+	} {
+		cmd, full := scraperCommand(image, args)
+		assert.Equal(t, []string{"node"}, cmd, image)
+		assert.Equal(t, append([]string{"/usr/src/app/main.js"}, args...), full, image)
+	}
+	assert.Len(t, args, 3, "the caller's slice is not modified")
 }

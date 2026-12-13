@@ -90,6 +90,22 @@ func newService(objs ...runtime.Object) (*ScrapeJobService, *fake.Clientset) {
 	return svc, client
 }
 
+func TestTriggerRunsTheGoScraperFromItsImage(t *testing.T) {
+	cron := cronJob("anime-scraper", "anime-scraper scrape new")
+	cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "harbor.floret.dev/weeb-vip/anime-scraper-go:1.0.0"
+	svc, client := newService(cron)
+	ctx := context.Background()
+
+	run, err := svc.Trigger(ctx, TriggerRequest{Kind: KindSeasonal, Season: "WINTER", Year: 2027}, "admin@example.com")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"/sbin/tini", "--", "anime-scraper"}, c.Command)
+	assert.Equal(t, []string{"seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"}, c.Args)
+	assert.Equal(t, []string{"/sbin/tini", "--", "anime-scraper", "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"}, run.Command)
+}
+
 func TestTriggerCopiesTheCronJobAndSwapsTheCommand(t *testing.T) {
 	svc, client := newService(cronJob("anime-scraper", "node /usr/src/app/main.js scrape new"))
 	ctx := context.Background()
@@ -108,7 +124,7 @@ func TestTriggerCopiesTheCronJobAndSwapsTheCommand(t *testing.T) {
 	assert.Equal(t, "harbor.floret.dev/weeb-vip/anime_scraper:1.25.0", c.Image, "image comes from the CronJob")
 	assert.Equal(t, "myanimelist-postgres.weeb.svc.cluster.local", c.Env[0].Value, "env comes from the CronJob")
 	assert.Equal(t, []string{"node"}, c.Command)
-	assert.Equal(t, []string{scraperEntrypoint, "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"}, c.Args)
+	assert.Equal(t, []string{"/usr/src/app/main.js", "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"}, c.Args)
 	assert.Equal(t, corev1.RestartPolicyNever, job.Spec.Template.Spec.RestartPolicy)
 	assert.Equal(t, int32(0), *job.Spec.BackoffLimit)
 	assert.Equal(t, int32(172800), *job.Spec.TTLSecondsAfterFinished)

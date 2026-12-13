@@ -219,9 +219,12 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 		return nil, fmt.Errorf("CronJob %s has no containers", cron.Name)
 	}
 
-	if plan.Command != nil {
-		spec.Template.Spec.Containers[0].Command = plan.Command
-		spec.Template.Spec.Containers[0].Args = plan.Args
+	switch c := &spec.Template.Spec.Containers[0]; {
+	case plan.ScraperCLI:
+		c.Command, c.Args = scraperCommand(c.Image, plan.Args)
+	case plan.Command != nil:
+		c.Command = plan.Command
+		c.Args = plan.Args
 	}
 	setEnv(&spec.Template.Spec.Containers[0], envRun, name)
 
