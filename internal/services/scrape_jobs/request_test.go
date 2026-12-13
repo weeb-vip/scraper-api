@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,9 +162,12 @@ func TestRequestCommands(t *testing.T) {
 		{source: "mal", media: MediaAnime, scope: TitlesSeason,
 			args:    []string{"seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1", "--data", "main,characters"},
 			summary: "Anime · Winter 2027 · MyAnimeList (main, characters)"},
-		{source: "mal", media: MediaAnime, scope: TitlesYear, options: opts("data", []string{}, "concurrency", 3),
-			args:    []string{"year", "2026", "--headless", "--limit", "3"},
-			summary: "Anime · 2026 · MyAnimeList (3 at once)"},
+		{source: "mal", media: MediaAnime, scope: TitlesYear, options: opts("data", []string{"main"}, "concurrency", 3),
+			args:    []string{"year", "2026", "--headless", "--limit", "3", "--data", "main"},
+			summary: "Anime · 2026 · MyAnimeList (main; 3 at once)"},
+		{source: "mal", media: MediaAnime, scope: TitlesUpdated,
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new", "--days", "7", "--data", "main,characters"},
+			summary: "Anime · Updated in the last 7 days · MyAnimeList (main, characters)"},
 		{source: "mal", media: MediaAnime, scope: TitlesIDs,
 			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main,characters", "https://myanimelist.net/anime/5114"},
 			summary: "Anime · 1 title · MyAnimeList (main, characters)"},
@@ -308,7 +312,7 @@ func TestRequestRejects(t *testing.T) {
 		{"source twice", ScrapeRequest{Media: MediaAnime, Scope: season, Sources: src("anilist", "anilist")}, "twice"},
 		{"season of manga", ScrapeRequest{Media: MediaManga, Scope: season, Sources: src("anilist")}, "AniList: Seasons are anime only"},
 		{"manga source for anime", ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog}, Sources: src("mangadex")}, "MangaDex has no anime"},
-		{"one of several cannot", ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: "7d"}, Sources: src("anilist", "mal")}, `MyAnimeList: MyAnimeList has no "recently changed" list`},
+		{"one of several cannot", ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesUpdated, Since: "7d"}, Sources: src("anilist", "mal")}, "MyAnimeList: MyAnimeList has no change feed"},
 		{"bad season", ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesSeason, Season: "AUTUMN", Year: 2027}, Sources: src("anilist")}, "season must be"},
 		{"year out of range", ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesYear, Year: 1800}, Sources: src("anilist")}, "year must be"},
 		{"bad window", ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: "2w"}, Sources: src("anilist")}, "since must be"},
@@ -346,6 +350,8 @@ func TestRequestRejectsBadOptions(t *testing.T) {
 		{"fraction", "anilist", opts("limit", 1.5), "whole number"},
 		{"concurrency too high", "mal", opts("concurrency", 9), "must be between 1 and 5"},
 		{"unknown data part", "mal", opts("data", []string{"pictures"}), "must be any of main, characters, episodes"},
+		{"data without main", "mal", opts("data", []string{"characters"}), "Data to fetch: must include main page"},
+		{"empty data", "mal", opts("data", []string{}), "must include main page"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -363,8 +369,17 @@ func TestRequestRejectsBadOptions(t *testing.T) {
 	assert.Contains(t, err.Error(), "must be any of main, characters")
 }
 
+func TestMALUpdatedRoundsHoursUpToDays(t *testing.T) {
+	plans, err := testCatalogue().PlanRequest(ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: "30h"},
+		Sources: []SourceSelection{{ID: "mal", Options: opts("data", []string{"main"})}}})
+	require.NoError(t, err)
+	assert.Contains(t, strings.Join(plans[0].Args, " "), "--new --days 2")
+}
+
 func TestSourcesCatalog(t *testing.T) {
 	cat := Sources()
+	assert.Equal(t, minYear, cat.Years.Min)
+	assert.Equal(t, time.Now().UTC().Year()+maxYearsAhead, cat.Years.Max)
 	assert.Equal(t, []Media{MediaAnime, MediaManga}, []Media{cat.Media[0].ID, cat.Media[1].ID})
 	var scopes []TitleScope
 	for _, s := range cat.Scopes {

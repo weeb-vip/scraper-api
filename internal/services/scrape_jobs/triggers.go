@@ -98,6 +98,12 @@ const (
 	maxSyncHours = maxDays * 24
 )
 
+// The years a season or year scope takes: see checkYear.
+const (
+	minYear       = 1917
+	maxYearsAhead = 2
+)
+
 // ErrInvalidTrigger wraps every validation failure, so the HTTP layer can tell
 // a bad request from a cluster error.
 var ErrInvalidTrigger = errors.New("invalid trigger")
@@ -685,8 +691,8 @@ func (c Catalogue) checkYear(year int) error {
 	}
 	// MAL's seasons start in 1917; the next year's seasons are announced
 	// well ahead, so allow up to two years out.
-	if year < 1917 || year > now().UTC().Year()+2 {
-		return invalid("year must be between 1917 and %d", now().UTC().Year()+2)
+	if year < minYear || year > now().UTC().Year()+maxYearsAhead {
+		return invalid("year must be between %d and %d", minYear, now().UTC().Year()+maxYearsAhead)
 	}
 	return nil
 }

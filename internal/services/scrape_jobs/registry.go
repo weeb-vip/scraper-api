@@ -51,7 +51,7 @@ var malSource = Source{
 			supported(TitlesSeason, "Scrapes the season's MAL page and every anime on it."),
 			supported(TitlesYear, "Re-scrapes every anime we hold for the year."),
 			supported(TitlesIDs, "Scrapes the pasted anime pages."),
-			unsupported(TitlesUpdated, `MyAnimeList has no "recently changed" list`),
+			supported(TitlesUpdated, "Titles whose links were collected in the window (MyAnimeList has no change feed); hours round up to a day."),
 			supported(TitlesCatalog, "Re-scrapes every anime page we have a link for: days of crawling."),
 			supported(TitlesAll, "Collects every anime link from MAL's index, then scrapes them all: days of crawling."),
 		}},
@@ -59,15 +59,15 @@ var malSource = Source{
 			unsupported(TitlesSeason, "Seasons are anime only"),
 			unsupported(TitlesYear, "MyAnimeList's year re-scrape is anime only"),
 			supported(TitlesIDs, "Scrapes the pasted manga pages."),
-			unsupported(TitlesUpdated, `MyAnimeList has no "recently changed" list`),
+			unsupported(TitlesUpdated, "MyAnimeList has no change feed, and its new-links scrape is anime only"),
 			supported(TitlesCatalog, "Re-scrapes every manga page we have a link for: days of crawling."),
 			supported(TitlesAll, "Collects manga links from MAL's ranking, then scrapes them all: days of crawling."),
 		}},
 	},
 	Options: []Option{
-		{ID: "data", Label: "Data to fetch", Type: OptionChoices, Default: []string{"main", "characters"},
+		{ID: "data", Label: "Data to fetch", Help: "The main page is always fetched.", Type: OptionChoices, Default: []string{"main", "characters"},
 			Choices: []OptionChoice{
-				{Value: "main", Label: "Main page"},
+				{Value: "main", Label: "Main page", Required: true},
 				{Value: "characters", Label: "Characters"},
 				{Value: "episodes", Label: "Episodes", Media: []Media{MediaAnime}},
 			}},
@@ -99,6 +99,11 @@ func buildMAL(c Catalogue, r SourceRun) (JobPlan, error) {
 		return c.planSeasonal(t)
 	case r.Scope == TitlesYear && r.Media == MediaAnime:
 		return c.planYear(t)
+	case r.Scope == TitlesUpdated && r.Media == MediaAnime:
+		// MAL has no change feed: the nearest thing is the links collected
+		// lately that were never scraped (scrape --new --days N).
+		t.Scope = ScopeNew
+		t.Days = windowDays(r.Since)
 	case r.Scope == TitlesIDs:
 		t.Scope = ScopeTitles
 	case r.Scope == TitlesCatalog:
@@ -125,6 +130,16 @@ func buildMAL(c Catalogue, r SourceRun) (JobPlan, error) {
 		return c.planManga(t)
 	}
 	return c.planAnime(t)
+}
+
+// windowDays turns a checked window ("7d", "12h") into whole days, rounding
+// hours up: MAL's --days counts days.
+func windowDays(window string) int {
+	n, _ := strconv.Atoi(window[:len(window)-1])
+	if strings.HasSuffix(window, "h") {
+		return (n + 23) / 24
+	}
+	return n
 }
 
 // --- AniList ---------------------------------------------------------------

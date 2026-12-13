@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 )
 
 // A scrape request is the same question whatever the source: what (anime or
@@ -140,6 +141,9 @@ type OptionChoice struct {
 	Value string  `json:"value"`
 	Label string  `json:"label"`
 	Media []Media `json:"media,omitempty"`
+	// Required choices are always in the list: a list without them is
+	// refused, and so is an empty one.
+	Required bool `json:"required,omitempty"`
 }
 
 func (o Option) appliesTo(m Media, s TitleScope) bool {
@@ -161,7 +165,14 @@ type Catalog struct {
 	Media   []MediaDef `json:"media"`
 	Scopes  []ScopeDef `json:"scopes"`
 	Seasons []string   `json:"seasons"`
-	Sources []Source   `json:"sources"`
+	// Years is the range a season or year scope takes.
+	Years   YearRange `json:"years"`
+	Sources []Source  `json:"sources"`
+}
+
+type YearRange struct {
+	Min int `json:"min"`
+	Max int `json:"max"`
 }
 
 // Sources returns the request choices and the registry.
@@ -170,6 +181,7 @@ func Sources() Catalog {
 		Media:   mediaDefs,
 		Scopes:  scopeDefs,
 		Seasons: []string{"WINTER", "SPRING", "SUMMER", "FALL"},
+		Years:   YearRange{Min: minYear, Max: time.Now().UTC().Year() + maxYearsAhead},
 		Sources: registry,
 	}
 }
@@ -494,6 +506,11 @@ func parseOption(opt Option, media Media, raw json.RawMessage) (any, error) {
 			}
 			if !slices.Contains(out, v) {
 				out = append(out, v)
+			}
+		}
+		for _, c := range opt.Choices {
+			if c.Required && slices.Contains(allowed, c.Value) && !slices.Contains(out, c.Value) {
+				return nil, fmt.Errorf("must include %s", strings.ToLower(c.Label))
 			}
 		}
 		return out, nil
