@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	labelRun        = "weeb.vip/scrape-run"
-	labelKind       = "weeb.vip/scrape-kind"
-	labelBase       = "weeb.vip/scrape-base"
+	labelRun  = "weeb.vip/scrape-run"
+	labelKind = "weeb.vip/scrape-kind"
+	labelBase = "weeb.vip/scrape-base"
+	// labelPod marks a scrape's pod, so two of them can be kept off the same
+	// node. The scheduled CronJobs' pods carry it too (weeb-argocd).
+	labelPod        = "weeb.vip/scrape-pod"
 	annoSummary     = "weeb.vip/scrape-summary"
 	annoTriggeredBy = "weeb.vip/triggered-by"
 	// The label the Job controller puts on a Job's pods.
@@ -243,6 +246,10 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 	for k, v := range labels {
 		spec.Template.Labels[k] = v
 	}
+	if plan.Scraper {
+		spec.Template.Labels[labelPod] = "true"
+		spreadAcrossNodes(&spec.Template.Spec)
+	}
 
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
@@ -258,6 +265,33 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 		},
 		Spec: spec,
 	}, nil
+}
+
+// spreadAcrossNodes keeps the pod off any node already running a scrape pod.
+// Only MAL scrapes get it: tvdb-sync is a light API client.
+// A scrape bursts several headless Chromiums with no CPU limit, so two on one
+// worker fight over its cores. Required, not preferred: with three workers a
+// fourth concurrent scrape waits Pending until one finishes, which is better
+// than doubling up. Any affinity the CronJob's template has is kept.
+func spreadAcrossNodes(spec *corev1.PodSpec) {
+	if spec.Affinity == nil {
+		spec.Affinity = &corev1.Affinity{}
+	}
+	if spec.Affinity.PodAntiAffinity == nil {
+		spec.Affinity.PodAntiAffinity = &corev1.PodAntiAffinity{}
+	}
+	anti := spec.Affinity.PodAntiAffinity
+	for _, term := range anti.RequiredDuringSchedulingIgnoredDuringExecution {
+		if term.TopologyKey == corev1.LabelHostname && term.LabelSelector != nil &&
+			term.LabelSelector.MatchLabels[labelPod] == "true" {
+			return // the template already spreads them
+		}
+	}
+	anti.RequiredDuringSchedulingIgnoredDuringExecution = append(anti.RequiredDuringSchedulingIgnoredDuringExecution,
+		corev1.PodAffinityTerm{
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelPod: "true"}},
+			TopologyKey:   corev1.LabelHostname,
+		})
 }
 
 // setEnv sets one plain env var on the container, replacing any entry of
