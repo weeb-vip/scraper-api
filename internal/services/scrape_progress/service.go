@@ -109,7 +109,7 @@ type Summary struct {
 	LastSeq int64 `json:"lastSeq"`
 }
 
-var kindOrder = map[string]int{"season": 0, "listing": 1, "anime": 2, "manga": 3, "cast": 4, "manga_cast": 5, "episodes": 6, "character": 7, "person": 8}
+var kindOrder = map[string]int{"season": 0, "listing": 1, "anime": 2, "manga": 3, "cast": 4, "manga_cast": 5, "episodes": 6, "character": 7, "person": 8, "anilist": 9}
 
 func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finishedAt *time.Time) (*Summary, error) {
 	run, err := s.Repository.GetRun(ctx, name)

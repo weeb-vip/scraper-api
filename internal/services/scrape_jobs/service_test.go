@@ -372,3 +372,78 @@ func TestSpreadAcrossNodesDoesNotDuplicate(t *testing.T) {
 	spreadAcrossNodes(&spec)
 	assert.Len(t, spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 1)
 }
+
+func goCronJob() *batchv1.CronJob {
+	cron := cronJob("anime-scraper", "anime-scraper scrape new")
+	cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Image = "harbor.floret.dev/weeb-vip/anime-scraper-go:1.0.0"
+	return cron
+}
+
+var aniListSync = TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "WINTER", Year: 2027}
+
+func TestTriggerAniListRunsTheGoScraper(t *testing.T) {
+	svc, client := newService(goCronJob())
+	ctx := context.Background()
+
+	run, err := svc.Trigger(ctx, aniListSync, "admin@example.com")
+	require.NoError(t, err)
+	assert.Regexp(t, `^scrape-anilist-20261212-100000-[0-9a-f]{4}$`, run.Name)
+	assert.Equal(t, "anilist", run.Kind)
+	assert.Equal(t, "AniList · Winter 2027 anime", run.Summary)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"/sbin/tini", "--", "anime-scraper"}, c.Command)
+	assert.Equal(t, []string{"sync", "anilist", "--kind", "anime", "--season", "WINTER_2027"}, c.Args)
+	assert.Contains(t, c.Env, corev1.EnvVar{Name: envRun, Value: run.Name}, "progress events go to the run's subject")
+	assert.Empty(t, job.Spec.Template.Labels[labelPod], "an API client, not a Chromium scrape: no node spreading")
+	assert.Nil(t, job.Spec.Template.Spec.Affinity)
+}
+
+func TestTriggerAniListRefusedOnTheNodeScraper(t *testing.T) {
+	// The Node image, and a MAL scrape running: the refusal is the image's,
+	// not a busy one the panel would offer to override.
+	running := scheduledJob("anime-scraper-123", "anime-scraper", clock)
+	svc, client := newService(cronJob("anime-scraper", "node /usr/src/app/main.js scrape new"), running)
+	ctx := context.Background()
+
+	_, err := svc.Trigger(ctx, aniListSync, "a")
+	require.ErrorIs(t, err, ErrInvalidTrigger)
+	assert.NotErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "Node scraper")
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "WINTER", Year: 2027, Force: true}, "a")
+	assert.ErrorIs(t, err, ErrInvalidTrigger, "force does not help")
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Len(t, jobs.Items, 1, "nothing created")
+}
+
+func TestTriggerAniListOneAtATime(t *testing.T) {
+	svc, _ := newService(goCronJob())
+	ctx := context.Background()
+
+	first, err := svc.Trigger(ctx, aniListSync, "a")
+	require.NoError(t, err)
+
+	_, err = svc.Trigger(ctx, aniListSync, "a")
+	assert.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "AniList sync "+first.Name)
+
+	forced := aniListSync
+	forced.Force = true
+	_, err = svc.Trigger(ctx, forced, "a")
+	assert.NoError(t, err, "force starts it anyway")
+}
+
+func TestAniListSyncAndMALScrapeDoNotBlockEachOther(t *testing.T) {
+	ctx := context.Background()
+
+	svc, _ := newService(goCronJob())
+	_, err := svc.Trigger(ctx, aniListSync, "a")
+	require.NoError(t, err)
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindManga, Scope: ScopeAll}, "a")
+	assert.NoError(t, err, "a running AniList sync does not hold up a MAL scrape")
+
+	svc, _ = newService(goCronJob(), scheduledJob("anime-scraper-123", "anime-scraper", clock))
+	_, err = svc.Trigger(ctx, aniListSync, "a")
+	assert.NoError(t, err, "nor does a running MAL scrape hold up an AniList sync")
+}
