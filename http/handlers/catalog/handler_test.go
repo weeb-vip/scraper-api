@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	repo "github.com/weeb-vip/scraper-api/internal/db/repositories/catalog_fields"
 	svc "github.com/weeb-vip/scraper-api/internal/services/catalog_fields"
 )
@@ -28,9 +29,9 @@ func (s *stubService) Precedence(context.Context) (*svc.PrecedenceView, error) {
 	return &svc.PrecedenceView{StaleAfterDays: 90}, s.err
 }
 
-func (s *stubService) SavePrecedence(_ context.Context, kind string, lists map[string][]string, by string) (*svc.PrecedenceView, []string, error) {
+func (s *stubService) SavePrecedence(_ context.Context, kind string, lists map[string][]string, by string) (*svc.SaveResult, error) {
 	s.record("save %s %v %s", kind, lists, by)
-	return &svc.PrecedenceView{}, []string{"title_en"}, s.err
+	return &svc.SaveResult{Precedence: &svc.PrecedenceView{}, Changed: []string{"title_en"}, Saved: lists}, s.err
 }
 
 func (s *stubService) ResetPrecedence(_ context.Context, kind, field, by string) (*svc.PrecedenceView, error) {
@@ -122,4 +123,10 @@ func TestMountedUnderScrapes(t *testing.T) {
 	assert.Equal(t, 200, do(r, "GET", "/api/scrapes/catalog/precedence", "").Code)
 	assert.Equal(t, 418, do(r, "GET", "/api/scrapes/catalog-run-1", "").Code)
 	assert.Equal(t, []string{"precedence"}, s.calls)
+}
+
+func TestSaveResponseShape(t *testing.T) {
+	rec := do(Router(&stubService{}), "PUT", "/precedence/anime", `{"fields":{"title_en":["kitsu"]}}`)
+	require.Equal(t, 200, rec.Code)
+	assert.JSONEq(t, `{"precedence":{"staleAfterDays":0,"kinds":null},"changed":["title_en"],"saved":{"title_en":["kitsu"]}}`, rec.Body.String())
 }

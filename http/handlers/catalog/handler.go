@@ -61,12 +61,12 @@ func (h *handler) savePrecedence(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	view, changed, err := h.svc.SavePrecedence(r.Context(), chi.URLParam(r, "kind"), req.Fields, actor(r))
+	res, err := h.svc.SavePrecedence(r.Context(), chi.URLParam(r, "kind"), req.Fields, actor(r))
 	if err != nil {
 		writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"precedence": view, "changed": changed})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *handler) resetPrecedence(w http.ResponseWriter, r *http.Request) {

@@ -33,7 +33,8 @@ type CatalogFieldsRepositoryImpl interface {
 	// SourceRecords is the stored record of every source id matched to the
 	// title by a live (not retired) external_id, as the merger reads them.
 	SourceRecords(ctx context.Context, kind, id string) ([]SourceRecord, error)
-	// WorkBySourceID is our work for a source's id, or nil.
+	// WorkBySourceID is our work for a source's live (not retired) id, or
+	// nil: the merger's relation resolver.
 	WorkBySourceID(ctx context.Context, source, sourceID string) (*TitleRef, error)
 	// Search finds titles of kind by title, id or MAL id.
 	Search(ctx context.Context, kind, query string, limit int) ([]TitleRef, error)
@@ -219,7 +220,7 @@ func (r *CatalogFieldsRepository) WorkBySourceID(ctx context.Context, source, so
 	var out []TitleRef
 	err := r.db.DB.WithContext(ctx).Raw(`SELECT w.id::text AS id, w.mal_id, w.type, w.title_en, w.title_romaji, w.title_jp AS title_native
 		FROM external_id e JOIN work w ON w.id = e.media_id
-		WHERE e.media_kind = 'work' AND e.source = ? AND e.source_id = ?`, source, sourceID).Scan(&out).Error
+		WHERE e.media_kind = 'work' AND e.source = ? AND e.source_id = ? AND e.retired_at IS NULL`, source, sourceID).Scan(&out).Error
 	if err != nil || len(out) == 0 {
 		return nil, err
 	}
@@ -244,7 +245,7 @@ func (r *CatalogFieldsRepository) Search(ctx context.Context, kind, query string
 		FROM `+table+`
 		WHERE id::text = ? OR mal_id::text = ?
 		   OR title_en ILIKE ? OR title_romaji ILIKE ? OR title_jp ILIKE ?
-		ORDER BY (id::text = ? OR mal_id::text = ?) DESC,
+		ORDER BY coalesce(id::text = ? OR mal_id::text = ?, false) DESC,
 		         (lower(coalesce(title_en, '')) = lower(?) OR lower(coalesce(title_romaji, '')) = lower(?)) DESC,
 		         coalesce(nullif(title_en, ''), title_romaji, title_jp)
 		LIMIT ?`,

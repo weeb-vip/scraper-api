@@ -44,7 +44,8 @@ func testRepo(t *testing.T) (CatalogFieldsRepositoryImpl, *gorm.DB) {
 	exec(`INSERT INTO external_id (media_kind, source, source_id, media_id, url, retired_at) VALUES
 		('anime', 'anilist', '5114', ?, 'https://anilist.co/anime/5114', NULL),
 		('anime', 'kitsu', '3936', ?, NULL, now()),
-		('work', 'anilist', '30025', ?, NULL, NULL)`, animeID, animeID, workID)
+		('work', 'anilist', '30025', ?, NULL, NULL),
+		('work', 'mangadex', 'md-gone', ?, NULL, now())`, animeID, animeID, workID, workID)
 	exec(`INSERT INTO source_record (media_kind, source, source_id, record, fetched_at) VALUES
 		('anime', 'anilist', '5114', '{"Synopsis": "AniList synopsis"}', '2026-12-01'),
 		('anime', 'kitsu', '3936', '{"Synopsis": "Retired Kitsu synopsis"}', '2026-12-01'),
@@ -125,6 +126,9 @@ func TestTitleAndSources(t *testing.T) {
 	ref, err = r.WorkBySourceID(ctx, "anilist", "1")
 	require.NoError(t, err)
 	assert.Nil(t, ref)
+	ref, err = r.WorkBySourceID(ctx, "mangadex", "md-gone")
+	require.NoError(t, err)
+	assert.Nil(t, ref, "a retired id names no work, as in the merger")
 
 	found, err := r.Search(ctx, "anime", "brother", 10)
 	require.NoError(t, err)
@@ -132,6 +136,13 @@ func TestTitleAndSources(t *testing.T) {
 	found, err = r.Search(ctx, "work", "25", 10)
 	require.NoError(t, err)
 	require.Len(t, found, 1, "by MAL id")
+	// A title without a MAL id that only mentions the number does not sort
+	// above the exact MAL id match (NULL sorts first under DESC).
+	gdbExec(t, r, `INSERT INTO anime (id, title_en) VALUES ('00000000-0000-0000-0000-00000000000b', 'Episode 5114 fan cut')`)
+	found, err = r.Search(ctx, "anime", "5114", 10)
+	require.NoError(t, err)
+	require.Len(t, found, 2)
+	assert.Equal(t, animeID, found[0].ID, "the MAL id match first")
 	found, err = r.Search(ctx, "anime", "100%_", 10)
 	require.NoError(t, err)
 	assert.Empty(t, found, "wildcards are literal")
@@ -186,4 +197,9 @@ func TestLocksAndUseValue(t *testing.T) {
 	var n int64
 	require.NoError(t, gdb.Raw(`SELECT count(*) FROM field_provenance WHERE media_id = '00000000-0000-0000-0000-000000000099'`).Scan(&n).Error)
 	assert.Zero(t, n, "no provenance for a missing title")
+}
+
+func gdbExec(t *testing.T, r CatalogFieldsRepositoryImpl, sql string, args ...any) {
+	t.Helper()
+	require.NoError(t, r.(*CatalogFieldsRepository).db.DB.Exec(sql, args...).Error)
 }

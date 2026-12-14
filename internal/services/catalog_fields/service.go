@@ -38,9 +38,8 @@ var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 // CatalogFieldsServiceImpl is the field precedence and provenance admin.
 type CatalogFieldsServiceImpl interface {
 	Precedence(ctx context.Context) (*PrecedenceView, error)
-	// SavePrecedence sets kind's lists (field to sources); it returns the
-	// lists after and the fields it changed.
-	SavePrecedence(ctx context.Context, kind string, lists map[string][]string, by string) (*PrecedenceView, []string, error)
+	// SavePrecedence sets kind's lists (field to sources).
+	SavePrecedence(ctx context.Context, kind string, lists map[string][]string, by string) (*SaveResult, error)
 	// ResetPrecedence sets a field's list back to the default.
 	ResetPrecedence(ctx context.Context, kind, field, by string) (*PrecedenceView, error)
 	Search(ctx context.Context, kind, query string) ([]repo.TitleRef, error)
@@ -97,6 +96,15 @@ func sourceLabel(kind, s string) string {
 // ---------------------------------------------------------------- precedence
 
 // PrecedenceView is every kind's lists.
+// SaveResult is a committed save: the lists saved, the fields that changed,
+// and every list read back afterwards (nil when that read failed: the save
+// still stands).
+type SaveResult struct {
+	Precedence *PrecedenceView     `json:"precedence"`
+	Changed    []string            `json:"changed"`
+	Saved      map[string][]string `json:"saved"`
+}
+
 type PrecedenceView struct {
 	StaleAfterDays int              `json:"staleAfterDays"`
 	Kinds          []KindPrecedence `json:"kinds"`
@@ -181,38 +189,38 @@ func equal(a, b []string) bool {
 	return true
 }
 
-func (s *CatalogFieldsService) SavePrecedence(ctx context.Context, kind string, lists map[string][]string, by string) (*PrecedenceView, []string, error) {
+func (s *CatalogFieldsService) SavePrecedence(ctx context.Context, kind string, lists map[string][]string, by string) (*SaveResult, error) {
 	k := NormKind(kind)
 	if k == "" {
-		return nil, nil, fmt.Errorf("%w: unknown kind %q", ErrInvalid, kind)
+		return nil, fmt.Errorf("%w: unknown kind %q", ErrInvalid, kind)
 	}
 	if len(lists) == 0 {
-		return nil, nil, fmt.Errorf("%w: no fields to save", ErrInvalid)
+		return nil, fmt.Errorf("%w: no fields to save", ErrInvalid)
 	}
 	clean := map[string][]string{}
 	for f, list := range lists {
 		def := fieldDef(k, f)
 		if def == nil || def.Field != f {
-			return nil, nil, fmt.Errorf("%w: %s has no field %q", ErrInvalid, kindLabel(k), f)
+			return nil, fmt.Errorf("%w: %s has no field %q", ErrInvalid, kindLabel(k), f)
 		}
 		if def.Resolution {
-			return nil, nil, fmt.Errorf("%w: %s has no source list (the highest resolution wins)", ErrInvalid, def.Label)
+			return nil, fmt.Errorf("%w: %s has no source list (the highest resolution wins)", ErrInvalid, def.Label)
 		}
 		if len(list) == 0 {
-			return nil, nil, fmt.Errorf("%w: %s needs at least one source", ErrInvalid, def.Label)
+			return nil, fmt.Errorf("%w: %s needs at least one source", ErrInvalid, def.Label)
 		}
 		kept, dropped := usable(k, list)
 		if len(dropped) > 0 {
-			return nil, nil, fmt.Errorf("%w: %s: unknown or repeated source %s", ErrInvalid, def.Label, strings.Join(dropped, ", "))
+			return nil, fmt.Errorf("%w: %s: unknown or repeated source %s", ErrInvalid, def.Label, strings.Join(dropped, ", "))
 		}
 		clean[f] = kept
 	}
 	changed, err := s.Repo.SavePrecedence(ctx, k, clean, by)
 	if errors.Is(err, repo.ErrNotFound) {
-		return nil, nil, fmt.Errorf("%w: %s", ErrNotFound, err)
+		return nil, fmt.Errorf("%w: %s", ErrNotFound, err)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	logger.FromCtx(ctx).Info("field precedence saved",
 		zap.String("kind", k), zap.Strings("changed", changed), zap.String("by", by), zap.Any("lists", clean))
@@ -220,7 +228,12 @@ func (s *CatalogFieldsService) SavePrecedence(ctx context.Context, kind string, 
 	if changed == nil {
 		changed = []string{}
 	}
-	return view, changed, err
+	if err != nil {
+		// The save committed: say so, without the lists read back.
+		logger.FromCtx(ctx).Warn("field precedence saved but not read back", zap.String("kind", k), zap.Error(err))
+		view = nil
+	}
+	return &SaveResult{Precedence: view, Changed: changed, Saved: clean}, nil
 }
 
 func (s *CatalogFieldsService) ResetPrecedence(ctx context.Context, kind, field, by string) (*PrecedenceView, error) {
@@ -403,27 +416,27 @@ func (s *CatalogFieldsService) TitleFields(ctx context.Context, kind, id string)
 
 	view := &TitleView{Kind: k, ID: t.ID, Title: displayTitle(t), MalID: t.MalID, Type: t.Type,
 		StaleAfterDays: int(StaleAfter / (24 * time.Hour)), Sources: []SourceView{}, Fields: []FieldView{}}
-	cands := map[string]map[string]value{}
+	picked, err := pickRecords(ctx, k, records, resolve)
+	if err != nil {
+		return nil, err
+	}
+	cands := picked.vals
 	stale := map[string]bool{}
-	live := map[string]bool{rowSource: true} // MAL is exempt, as in the merger
+	// live: MAL always (as in the merger), and every source with a
+	// readable record.
+	live := map[string]bool{rowSource: true}
 	now := s.now()
-	for _, r := range records {
+	for src, at := range picked.fetched {
+		live[src] = true
+		if now.Sub(at) > StaleAfter {
+			stale[src] = true
+		}
+	}
+	for i, r := range records {
 		sv := SourceView{Source: r.Source, Label: sourceLabel(k, r.Source), SourceID: r.SourceID, FetchedAt: r.FetchedAt,
-			Stale: now.Sub(r.FetchedAt) > StaleAfter}
+			Stale: now.Sub(r.FetchedAt) > StaleAfter, Unreadable: picked.unreadable[i]}
 		if r.URL != nil {
 			sv.URL = *r.URL
-		}
-		live[r.Source] = true
-		if _, seen := cands[r.Source]; !seen {
-			vals, err := recordValues(ctx, k, r.Record, resolve)
-			if err != nil {
-				sv.Unreadable = true
-			} else {
-				cands[r.Source] = vals
-				if sv.Stale {
-					stale[r.Source] = true
-				}
-			}
 		}
 		view.Sources = append(view.Sources, sv)
 	}
@@ -611,19 +624,21 @@ func (s *CatalogFieldsService) UseSource(ctx context.Context, kind, id, field, s
 		}
 		return w.ID, nil
 	}
+	picked, err := pickRecords(ctx, k, records, resolve)
+	if err != nil {
+		return nil, err
+	}
+	vals, ok := picked.vals[source]
+	if !ok {
+		for _, r := range records {
+			if r.Source == source {
+				return nil, fmt.Errorf("%w: %s's record of this title is unreadable", ErrInvalid, sourceLabel(k, source))
+			}
+		}
+	}
 	var chosen *value
-	for _, r := range records {
-		if r.Source != source {
-			continue
-		}
-		vals, err := recordValues(ctx, k, r.Record, resolve)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s's record of this title is unreadable", ErrInvalid, sourceLabel(k, source))
-		}
-		if v, ok := vals[def.Field]; ok {
-			chosen = &v
-		}
-		break
+	if v, ok := vals[def.Field]; ok {
+		chosen = &v
 	}
 	if chosen == nil {
 		return nil, fmt.Errorf("%w: %s has no %s for this title", ErrInvalid, sourceLabel(k, source), strings.ToLower(def.Label))

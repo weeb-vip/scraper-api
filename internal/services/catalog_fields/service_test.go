@@ -3,6 +3,7 @@ package catalog_fields
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -22,6 +23,11 @@ type fakeRepo struct {
 	prov    map[string][]repo.Provenance
 	records map[string][]repo.SourceRecord
 	works   map[string]string // source/sourceID -> work id
+	// worksErr fails WorkBySourceID; reloadErr fails Precedence once a
+	// save has gone through.
+	worksErr  error
+	reloadErr error
+	precErr   error
 
 	saved    map[string][]string
 	savedBy  string
@@ -44,10 +50,16 @@ type useCall struct {
 	by     string
 }
 
-func (f *fakeRepo) Precedence(context.Context) ([]repo.Precedence, error) { return f.prec, nil }
+func (f *fakeRepo) Precedence(context.Context) ([]repo.Precedence, error) {
+	if f.precErr != nil {
+		return nil, f.precErr
+	}
+	return f.prec, nil
+}
 
 func (f *fakeRepo) SavePrecedence(_ context.Context, kind string, lists map[string][]string, by string) ([]string, error) {
 	f.saved, f.savedBy = lists, by
+	f.precErr = f.reloadErr
 	var changed []string
 	for i, p := range f.prec {
 		if l, ok := lists[p.Field]; ok && p.MediaKind == kind {
@@ -85,6 +97,9 @@ func (f *fakeRepo) SourceRecords(_ context.Context, _ string, id string) ([]repo
 }
 
 func (f *fakeRepo) WorkBySourceID(_ context.Context, source, sourceID string) (*repo.TitleRef, error) {
+	if f.worksErr != nil {
+		return nil, f.worksErr
+	}
 	if id, ok := f.works[source+"/"+sourceID]; ok {
 		return &repo.TitleRef{ID: id}, nil
 	}
@@ -324,18 +339,31 @@ func TestSavePrecedenceValidates(t *testing.T) {
 		{"image": {"anilist"}},
 		{"chapters": {"anilist"}},
 	} {
-		_, _, err := s.SavePrecedence(ctx, "anime", bad, "me")
+		_, err := s.SavePrecedence(ctx, "anime", bad, "me")
 		assert.ErrorIs(t, err, ErrInvalid, "%v", bad)
 	}
-	_, _, err := s.SavePrecedence(ctx, "film", map[string][]string{"title_en": {"anilist"}}, "me")
+	_, err := s.SavePrecedence(ctx, "film", map[string][]string{"title_en": {"anilist"}}, "me")
 	assert.ErrorIs(t, err, ErrInvalid)
 	assert.Nil(t, f.saved)
 
-	view, changed, err := s.SavePrecedence(ctx, "manga", map[string][]string{"status": {"anilist", "mangadex"}}, "me@weeb.vip")
+	res, err := s.SavePrecedence(ctx, "manga", map[string][]string{"status": {"anilist", "mangadex"}}, "me@weeb.vip")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"status"}, changed)
+	assert.Equal(t, []string{"status"}, res.Changed)
 	assert.Equal(t, "me@weeb.vip", f.savedBy)
-	assert.Equal(t, []string{"anilist", "mangadex"}, view.Kinds[1].Fields[0].Sources)
+	assert.Equal(t, []string{"anilist", "mangadex"}, res.Precedence.Kinds[1].Fields[0].Sources)
+	assert.Equal(t, map[string][]string{"status": {"anilist", "mangadex"}}, res.Saved)
+}
+
+// The save committed; failing to read the lists back afterwards does not
+// make it look failed.
+func TestSavePrecedenceSucceedsWhenTheReloadFails(t *testing.T) {
+	s, f := newService(t)
+	f.reloadErr = errors.New("connection reset")
+	res, err := s.SavePrecedence(context.Background(), "anime", map[string][]string{"synopsis": {"kitsu"}}, "me")
+	require.NoError(t, err)
+	assert.Nil(t, res.Precedence, "not reloaded")
+	assert.Equal(t, []string{"synopsis"}, res.Changed)
+	assert.Equal(t, map[string][]string{"synopsis": {"kitsu"}}, res.Saved)
 }
 
 func TestResetPrecedence(t *testing.T) {
@@ -373,4 +401,82 @@ func TestWorkValues(t *testing.T) {
 	assert.Equal(t, 120, vals["chapters"].raw)
 	assert.NotContains(t, vals, "volumes", "0 is not a value")
 	assert.NotContains(t, vals, "episodes", "not a work field")
+}
+
+func badRecord(source, id string) repo.SourceRecord {
+	return repo.SourceRecord{Source: source, SourceID: id, FetchedAt: now.Add(-time.Hour), Record: "{not json"}
+}
+
+// A database error resolving a relation is the request's error, not an
+// unreadable record.
+func TestTitleFieldsResolverErrorIsNotUnreadable(t *testing.T) {
+	s, f := newService(t)
+	f.worksErr = errors.New("connection refused")
+	_, err := s.TitleFields(context.Background(), "anime", animeID)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrInvalid)
+	assert.Contains(t, err.Error(), "connection refused")
+
+	_, err = s.UseSource(context.Background(), "anime", animeID, "synopsis", "kitsu", "me")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrInvalid)
+}
+
+func TestRecordValuesSeparatesUnreadableFromLookupErrors(t *testing.T) {
+	_, err := recordValues(context.Background(), "anime", "{not json", nil)
+	assert.ErrorIs(t, err, errUnreadable)
+	failing := func(context.Context, string, string) (string, error) { return "", errors.New("db down") }
+	raw := `{"Relations":[{"Type":"source","Ref":{"Kind":"work","Source":"anilist","SourceID":"1"}}]}`
+	_, err = recordValues(context.Background(), "anime", raw, failing)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errUnreadable)
+}
+
+// A source's first readable record is its answer, as in the merger: an
+// unreadable one ahead of it does not hide it, for the view or for "use".
+func TestFirstReadableRecordPerSource(t *testing.T) {
+	s, f := newService(t)
+	recs := f.records[animeID]
+	f.records[animeID] = append([]repo.SourceRecord{badRecord("kitsu", "k0")}, recs...)
+	v, err := s.TitleFields(context.Background(), "anime", animeID)
+	require.NoError(t, err)
+	syn := field(t, v, "synopsis")
+	var kitsu *Candidate
+	for i := range syn.Candidates {
+		if syn.Candidates[i].Source == "kitsu" {
+			kitsu = &syn.Candidates[i]
+		}
+	}
+	require.NotNil(t, kitsu)
+	require.NotNil(t, kitsu.Value)
+	assert.Equal(t, "Kitsu synopsis", kitsu.Value.Display)
+	assert.True(t, v.Sources[0].Unreadable || v.Sources[1].Unreadable, "the unreadable record is flagged")
+
+	_, err = s.UseSource(context.Background(), "anime", animeID, "synopsis", "kitsu", "me")
+	require.NoError(t, err)
+	require.Len(t, f.used, 1)
+	assert.Equal(t, "Kitsu synopsis", f.used[0].value)
+
+	// Every record of the source unreadable: invalid, with nothing written.
+	f.records[animeID] = []repo.SourceRecord{badRecord("kitsu", "k0"), badRecord("kitsu", "k2")}
+	_, err = s.UseSource(context.Background(), "anime", animeID, "synopsis", "kitsu", "me")
+	assert.ErrorIs(t, err, ErrInvalid)
+	assert.Len(t, f.used, 1)
+}
+
+// Only a readable record makes its source live: the row's value stops
+// standing for a source whose only record cannot be read.
+func TestUnreadableRecordIsNotLive(t *testing.T) {
+	s, f := newService(t)
+	f.prov[animeID] = append(f.prov[animeID], repo.Provenance{Field: "title_en", Source: "anilist", UpdatedAt: now})
+	f.records[animeID] = []repo.SourceRecord{
+		badRecord("anilist", "5114"),
+		{Source: "kitsu", SourceID: "k1", FetchedAt: now.Add(-time.Hour),
+			Record: `{"Titles":[{"Lang":"en","Text":"Kitsu English"}]}`},
+	}
+	v, err := s.TitleFields(context.Background(), "anime", animeID)
+	require.NoError(t, err)
+	en := field(t, v, "title_en")
+	assert.Equal(t, "anilist", en.Source)
+	assert.Equal(t, "kitsu", en.NextPick, "AniList's row value no longer stands")
 }

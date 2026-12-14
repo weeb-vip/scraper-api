@@ -3,7 +3,9 @@ package catalog_fields
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	repo "github.com/weeb-vip/scraper-api/internal/db/repositories/catalog_fields"
 	"strings"
 	"time"
 )
@@ -128,12 +130,17 @@ var workStatus = map[string]string{
 // workResolver is our work id for a source's id, or "".
 type workResolver func(ctx context.Context, source, sourceID string) (string, error)
 
+// errUnreadable is a stored record that does not decode.
+var errUnreadable = errors.New("unreadable record")
+
 // recordValues is catalog.RecordValues: a stored record's field values in
-// the columns' vocabulary. A source without a field has no key.
+// the columns' vocabulary. A source without a field has no key. A record
+// that does not decode is errUnreadable; any other error is resolve's (the
+// database) and fails the request, as it fails the merger's title.
 func recordValues(ctx context.Context, kind, raw string, resolve workResolver) (map[string]value, error) {
 	var rec record
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errUnreadable, err)
 	}
 	v := map[string]value{}
 	for _, t := range rec.Titles {
@@ -252,4 +259,37 @@ func positive(n *int) *int {
 		return nil
 	}
 	return n
+}
+
+// sourceValues is each source's answer for a title, chosen as the merger
+// chooses: a source's first record (in SourceRecords' order) that reads.
+type sourceValues struct {
+	// vals is source to its answer; fetched when that record was fetched.
+	vals    map[string]map[string]value
+	fetched map[string]time.Time
+	// unreadable is the index (into the records) of each record that did
+	// not decode.
+	unreadable map[int]bool
+}
+
+// pickRecords reads records into a sourceValues. It fails only on resolve's
+// errors; an unreadable record is noted and the source's next one tried.
+func pickRecords(ctx context.Context, kind string, records []repo.SourceRecord, resolve workResolver) (*sourceValues, error) {
+	sv := &sourceValues{vals: map[string]map[string]value{}, fetched: map[string]time.Time{}, unreadable: map[int]bool{}}
+	for i, r := range records {
+		if _, seen := sv.vals[r.Source]; seen {
+			continue
+		}
+		vals, err := recordValues(ctx, kind, r.Record, resolve)
+		if errors.Is(err, errUnreadable) {
+			sv.unreadable[i] = true
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		sv.vals[r.Source] = vals
+		sv.fetched[r.Source] = r.FetchedAt
+	}
+	return sv, nil
 }
