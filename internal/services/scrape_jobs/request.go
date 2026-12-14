@@ -80,6 +80,15 @@ type Source struct {
 	Exclusive bool `json:"exclusive"`
 	// TitleFormats says what Specific titles takes from this source.
 	TitleFormats string `json:"titleFormats"`
+	// RunCaption is the run page's line under its progress bar: what the
+	// source's runs list and what each item adds. Empty: no caption.
+	RunCaption string `json:"runCaption,omitempty"`
+	// RunKinds are the run kinds (the scrape-kind label) this source's runs
+	// carry, and ItemKinds the progress item kinds they report, so the run
+	// page can tell a run's source, a scheduled run (kind cronjob) by its
+	// items.
+	RunKinds  []Kind   `json:"runKinds"`
+	ItemKinds []string `json:"itemKinds"`
 	// Media has an entry for every Media, supported or not, and each
 	// supported one an entry for every scope.
 	Media   []MediaSupport `json:"media"`

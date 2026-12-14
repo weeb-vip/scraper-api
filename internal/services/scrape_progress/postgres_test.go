@@ -21,7 +21,7 @@ import (
 )
 
 // migrations are the scrape progress migrations, oldest first.
-var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale", "20261213000000_scrape_run_reports_progress"}
+var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale", "20261213000000_scrape_run_reports_progress", "20261214000000_scrape_run_expected"}
 
 // Runs the repository's SQL against a real Postgres. Set
 // SCRAPE_PROGRESS_TEST_DSN to a scratch database, e.g.
@@ -552,7 +552,7 @@ func TestPostgresQueuePositions(t *testing.T) {
 func TestPostgresReportsProgressBackfill(t *testing.T) {
 	svc, gdb := testService(t)
 	ctx := context.Background()
-	m := migrations[len(migrations)-1]
+	m := "20261213000000_scrape_run_reports_progress"
 	down, err := os.ReadFile("../../../db/migrations/" + m + ".down.sql")
 	require.NoError(t, err)
 	require.NoError(t, gdb.Exec(string(down)).Error)
@@ -595,4 +595,40 @@ func TestPostgresReportsProgressBackfill(t *testing.T) {
 
 	silent := get("silent")
 	assert.False(t, silent.Scheduled, "silent is not a controller name either")
+}
+
+// run.expected is kept on the run, the newest by seq standing, and the run
+// page's summary carries it; saving the Job's side of the run keeps it.
+func TestPostgresExpected(t *testing.T) {
+	svc, _ := testService(t)
+	ctx := context.Background()
+	name := "scrape-anilist-all-1"
+	ev := func(seq int64, e Event) Event {
+		e.Run, e.Seq, e.Ts = name, seq, at(int(seq))
+		return e
+	}
+	require.NoError(t, svc.Apply(ctx, []Event{
+		ev(1, Event{Ev: EvRunStarted, Command: "sync anilist --all", Workers: 1}),
+		ev(2, Event{Ev: EvRunExpected, Expected: 120, More: true}),
+		ev(3, Event{Ev: EvItemQueued, ID: "anilist:1", Kind: "anilist", Label: "One"}),
+	}))
+	sum, err := svc.Summary(ctx, name, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ptr(120), sum.Expected)
+	assert.True(t, sum.ExpectedMore)
+
+	// A later estimate, then an older one redelivered late: the later stands.
+	require.NoError(t, svc.Apply(ctx, []Event{ev(5, Event{Ev: EvRunExpected, Expected: 4870, More: false})}))
+	require.NoError(t, svc.Apply(ctx, []Event{ev(4, Event{Ev: EvRunExpected, Expected: 900, More: true})}))
+	require.NoError(t, svc.Repository.SaveRunMeta(ctx, []repo.ScrapeRun{{Name: name, Kind: "anilist", Summary: "AniList: every anime", CreatedAt: t0}}))
+	sum, err = svc.Summary(ctx, name, nil)
+	require.NoError(t, err)
+	assert.Equal(t, ptr(4870), sum.Expected)
+	assert.False(t, sum.ExpectedMore)
+
+	// A run that sent none has none.
+	require.NoError(t, svc.Apply(ctx, []Event{{Ev: EvRunStarted, Run: "seasonal-1", Seq: 1, Ts: at(0)}}))
+	sum, err = svc.Summary(ctx, "seasonal-1", nil)
+	require.NoError(t, err)
+	assert.Nil(t, sum.Expected)
 }

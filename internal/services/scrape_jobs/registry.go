@@ -55,6 +55,9 @@ var malSource = Source{
 	Description:  "Scrapes MAL's pages with a headless browser. One MAL scrape runs at a time.",
 	Exclusive:    true,
 	TitleFormats: "MAL URLs or ids",
+	RunCaption:   "Every anime adds a cast list and an episode list, every manga a character list; every cast list adds characters and voice actors.",
+	RunKinds:     []Kind{KindSeasonal, KindYear, KindAnime, KindManga, KindCollect, KindItems},
+	ItemKinds:    []string{"season", "listing", "anime", "manga", "cast", "manga_cast", "episodes", "character", "person", "page"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			supported(TitlesSeason, "Scrapes the season's MAL page and every anime on it."),
@@ -180,6 +183,9 @@ var aniListSource = Source{
 	Label:        "AniList",
 	Description:  "Syncs titles from AniList's API, matched to ours by external id and merged field by field.",
 	TitleFormats: "AniList URLs or ids",
+	RunCaption:   "One item per AniList title, synced as the walk reaches it; nothing queues more.",
+	RunKinds:     []Kind{KindAniList},
+	ItemKinds:    []string{"anilist"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			supported(TitlesSeason, "One season's anime on AniList: minutes."),
@@ -248,6 +254,8 @@ var tvdbSource = Source{
 	ID:          "tvdb",
 	Label:       "TheTVDB",
 	Description: "Derives seasons for anime with a TheTVDB id and republishes every link, so episodes and artwork refresh.",
+	RunKinds:    []Kind{KindTVDB},
+	ItemKinds:   []string{},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			unsupported(TitlesSeason, tvdbEpisodesOnly),
@@ -295,6 +303,9 @@ var mangaDexSource = Source{
 	Label:        "MangaDex",
 	Description:  "Matches MangaDex manga to our works by their MAL link and records their MangaUpdates link and tags. Never creates a title.",
 	TitleFormats: "MangaDex title URLs or manga ids (UUIDs)",
+	RunCaption:   "One item per MangaDex manga that is one of our works; manga we don't have are read and skipped, not listed.",
+	RunKinds:     []Kind{KindMangaDex},
+	ItemKinds:    []string{"mangadex"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Reason: "MangaDex has no anime"},
 		{Media: MediaManga, Supported: true, Scopes: []ScopeSupport{
@@ -342,6 +353,9 @@ var mangaUpdatesSource = Source{
 	Label:        "MangaUpdates",
 	Description:  "Refreshes the MangaUpdates series MangaDex tied to our works: publication status, volumes, chapters. Never creates a title.",
 	TitleFormats: "MangaUpdates series URLs, ids or slugs",
+	RunCaption:   "One item per MangaUpdates series tied to one of our works, least recently refreshed first.",
+	RunKinds:     []Kind{KindMangaUpdates},
+	ItemKinds:    []string{"mangaupdates"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Reason: "MangaUpdates has no anime"},
 		{Media: MediaManga, Supported: true, Scopes: []ScopeSupport{

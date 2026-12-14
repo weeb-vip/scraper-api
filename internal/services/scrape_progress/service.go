@@ -105,6 +105,11 @@ type Summary struct {
 	Eta              Eta     `json:"eta"`
 	// Deduped is how many repeat voice actors the scraper did not queue.
 	Deduped int `json:"deduped"`
+	// Expected is how many items the run expects in all, when its scraper
+	// could say (an AniList sync); absent otherwise. ExpectedMore: it can
+	// still grow, so it is a floor ("at least").
+	Expected     *int `json:"expected,omitempty"`
+	ExpectedMore bool `json:"expectedMore"`
 	// LastSeq lets the live stream send only what changed after this.
 	LastSeq int64 `json:"lastSeq"`
 }
@@ -123,6 +128,7 @@ func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finish
 	out.HasEvents = true
 	out.StartedAt, out.LastEventAt, out.EndedAt = utc(run.StartedAt), utc(run.LastEventAt), utc(run.EndedAt)
 	out.Workers, out.Deduped, out.LastSeq = run.Workers, run.Deduped, run.LastSeq
+	out.Expected, out.ExpectedMore = run.Expected, run.ExpectedMore
 
 	counts, err := s.Repository.StateCounts(ctx, []string{name})
 	if err != nil {

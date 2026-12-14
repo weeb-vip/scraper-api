@@ -98,6 +98,36 @@ func TestRegistryIsComplete(t *testing.T) {
 	}
 }
 
+// The run page tells a run's source from its kind, or for a scheduled run
+// (kind cronjob) from its items: each run kind and item kind belongs to one
+// source at most, and every source that reports items says what they add.
+func TestRegistryClaimsRunAndItemKinds(t *testing.T) {
+	runKinds, itemKinds := map[Kind]string{}, map[string]string{}
+	for _, src := range registry {
+		assert.NotNil(t, src.RunKinds, src.ID)
+		assert.NotNil(t, src.ItemKinds, "%s: an empty list, not null, in the JSON", src.ID)
+		for _, k := range src.RunKinds {
+			assert.Empty(t, runKinds[k], "run kind %s claimed by %s and %s", k, runKinds[k], src.ID)
+			runKinds[k] = src.ID
+		}
+		for _, k := range src.ItemKinds {
+			assert.Empty(t, itemKinds[k], "item kind %s claimed by %s and %s", k, itemKinds[k], src.ID)
+			itemKinds[k] = src.ID
+		}
+		if len(src.ItemKinds) > 0 {
+			assert.NotEmpty(t, src.RunCaption, "%s says what its items add", src.ID)
+		}
+	}
+	assert.NotContains(t, runKinds, KindCronJob, "a scheduled run is told by its items")
+	// The item kinds anime-scraper-go reports (scrape_progress's kindOrder).
+	for _, k := range []string{"season", "listing", "anime", "manga", "cast", "manga_cast", "episodes", "character", "person", "anilist", "mangadex", "mangaupdates"} {
+		assert.NotEmpty(t, itemKinds[k], "item kind %s has a source", k)
+	}
+	assert.Equal(t, "anilist", itemKinds["anilist"])
+	assert.Equal(t, "mal", itemKinds["cast"])
+	assert.NotContains(t, Sources().Sources[1].RunCaption, "cast list", "AniList's caption is its own")
+}
+
 // TestRegistryShareOptionLabels: the form shows one control per option id,
 // so sources that share an id must agree on what it is.
 func TestRegistryShareOptionLabels(t *testing.T) {

@@ -24,10 +24,17 @@ type ScrapeRun struct {
 	EndedAt         *time.Time
 	LastSeq         int64
 	Deduped         int
-	Status          string
-	Reason          string
-	FinishedAt      *time.Time
-	UpdatedAt       time.Time
+	// Expected is the items the run expects in all, from its last
+	// run.expected; nil when it sent none. ExpectedMore: that can still grow.
+	// ExpectedSeq is the seq it came in, so an older one folded late never
+	// replaces it.
+	Expected     *int
+	ExpectedMore bool
+	ExpectedSeq  int64
+	Status       string
+	Reason       string
+	FinishedAt   *time.Time
+	UpdatedAt    time.Time
 }
 
 func (ScrapeRun) TableName() string { return "scrape_run" }
