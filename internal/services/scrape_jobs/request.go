@@ -83,6 +83,11 @@ type Source struct {
 	// RunCaption is the run page's line under its progress bar: what the
 	// source's runs list and what each item adds. Empty: no caption.
 	RunCaption string `json:"runCaption,omitempty"`
+	// ChartCaption and WorkListCaption are the run page's lines beside its
+	// known-against-finished chart and its work list: what the chart's
+	// "known" line counts and what a row is, for this source. Empty: none.
+	ChartCaption    string `json:"chartCaption,omitempty"`
+	WorkListCaption string `json:"workListCaption,omitempty"`
 	// RunKinds are the run kinds (the scrape-kind label) this source's runs
 	// carry, and ItemKinds the progress item kinds they report, so the run
 	// page can tell a run's source, a scheduled run (kind cronjob) by its

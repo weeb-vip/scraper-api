@@ -116,6 +116,8 @@ func TestRegistryClaimsRunAndItemKinds(t *testing.T) {
 		}
 		if len(src.ItemKinds) > 0 {
 			assert.NotEmpty(t, src.RunCaption, "%s says what its items add", src.ID)
+			assert.NotEmpty(t, src.ChartCaption, "%s says what its chart counts", src.ID)
+			assert.NotEmpty(t, src.WorkListCaption, "%s says what a work list row is", src.ID)
 		}
 	}
 	assert.NotContains(t, runKinds, KindCronJob, "a scheduled run is told by its items")
@@ -126,6 +128,8 @@ func TestRegistryClaimsRunAndItemKinds(t *testing.T) {
 	assert.Equal(t, "anilist", itemKinds["anilist"])
 	assert.Equal(t, "mal", itemKinds["cast"])
 	assert.NotContains(t, Sources().Sources[1].RunCaption, "cast list", "AniList's caption is its own")
+	assert.NotContains(t, Sources().Sources[1].ChartCaption, "queue more pages", "AniList's chart caption is its own")
+	assert.Contains(t, malSource.WorkListCaption, "under the page that queued it")
 }
 
 // TestRegistryShareOptionLabels: the form shows one control per option id,
