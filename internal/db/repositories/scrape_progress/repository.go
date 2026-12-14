@@ -172,10 +172,10 @@ func (r *ScrapeProgressRepository) Fold(ctx context.Context, runName string, ite
 	start := time.Now()
 	defer func() { observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodUpdate, err) }()
 
-	var seqBefore, seqAfter int64
+	var eventsBefore, eventsAfter int64
 	defer func() {
 		for _, at := range analyzeAt {
-			if err == nil && seqBefore < at && seqAfter >= at {
+			if err == nil && eventsBefore < at && eventsAfter >= at {
 				// Best effort: stale statistics are slow, not wrong.
 				_ = r.db.DB.WithContext(ctx).Exec("ANALYZE scrape_run_item").Error
 				return
@@ -207,12 +207,12 @@ func (r *ScrapeProgressRepository) Fold(ctx context.Context, runName string, ite
 				before[rows[i].ID] = placementOf(&rows[i])
 			}
 		}
-		seqBefore = run.LastSeq
+		eventsBefore = run.Events
 		changed, err := fn(&run, items)
 		if err != nil {
 			return err
 		}
-		seqAfter = run.LastSeq
+		eventsAfter = run.Events
 		run.UpdatedAt = time.Now()
 		if err := tx.Save(&run).Error; err != nil {
 			return err
@@ -412,7 +412,7 @@ func (r *ScrapeProgressRepository) SaveRunMeta(ctx context.Context, runs []Scrap
 			{Column: clause.Column{Name: "finished_at"}, Value: gorm.Expr("COALESCE(EXCLUDED.finished_at, scrape_run.finished_at)")},
 			{Column: clause.Column{Name: "updated_at"}, Value: gorm.Expr("EXCLUDED.updated_at")},
 		},
-	}).Omit("started_at", "last_event_at", "ended_at", "last_seq", "deduped", "workers", "expected", "expected_more", "expected_seq").Create(&runs).Error
+	}).Omit("started_at", "last_event_at", "ended_at", "last_seq", "deduped", "workers", "expected", "expected_more", "expected_seq", "passes", "passes_started", "passes_ended", "events").Create(&runs).Error
 	observe(start, "scrape_run", metrics_lib.DatabaseMetricMethodInsert, err)
 	return err
 }

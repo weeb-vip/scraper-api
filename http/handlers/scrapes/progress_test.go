@@ -21,7 +21,7 @@ import (
 type stubProgress struct {
 	mu          sync.Mutex
 	itemsReq    scrape_progress.ItemsRequest
-	summaryEnd  *time.Time
+	summaryJob  scrape_progress.JobState
 	plan        scrape_progress.RetryPlan
 	changes     []scrape_progress.Changes
 	cancelled   string
@@ -31,9 +31,9 @@ type stubProgress struct {
 }
 
 func (s *stubProgress) Apply(context.Context, []scrape_progress.Event) error { return nil }
-func (s *stubProgress) Summary(_ context.Context, name string, end *time.Time) (*scrape_progress.Summary, error) {
-	s.summaryEnd = end
-	return &scrape_progress.Summary{Run: name, HasEvents: true, Live: end == nil, Counts: scrape_progress.Counts{Known: 3}}, nil
+func (s *stubProgress) Summary(_ context.Context, name string, job scrape_progress.JobState) (*scrape_progress.Summary, error) {
+	s.summaryJob = job
+	return &scrape_progress.Summary{Run: name, HasEvents: true, Live: job.FinishedAt == nil, Counts: scrape_progress.Counts{Known: 3}}, nil
 }
 func (s *stubProgress) Items(_ context.Context, _ string, req scrape_progress.ItemsRequest) (*scrape_progress.ItemsPage, error) {
 	s.itemsReq = req
@@ -128,8 +128,19 @@ func TestSummaryPassesTheRunsEnd(t *testing.T) {
 	progress := &stubProgress{}
 	rec := do(t, Router(&stubService{}, progress), "GET", "/r/summary", "")
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Nil(t, progress.summaryEnd, "a running run has no end")
+	assert.Nil(t, progress.summaryJob.FinishedAt, "a running run has no end")
+	assert.True(t, progress.summaryJob.Running, "and says so, so a pass's run.summary does not end it")
 	assert.Contains(t, rec.Body.String(), `"live":true`)
+}
+
+func TestSummaryOfAnArchivedRunEnds(t *testing.T) {
+	created := time.Date(2026, 12, 14, 3, 18, 18, 0, time.UTC)
+	progress := &stubProgress{archivedRun: &scrape_jobs.Run{Name: "gone", Archived: true, Status: scrape_jobs.StatusUnknown, CreatedAt: created}}
+	rec := do(t, Router(&stubService{getErr: scrape_jobs.ErrNotFound}, progress), "GET", "/gone/summary", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, progress.summaryJob.Running)
+	assert.Equal(t, &created, progress.summaryJob.FinishedAt, "a Job gone without an end is not coming back")
+	assert.Equal(t, created, progress.summaryJob.CreatedAt)
 }
 
 func TestItemsParsesTheQuery(t *testing.T) {

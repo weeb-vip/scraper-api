@@ -24,7 +24,17 @@ func ptr[T any](v T) *T { return &v }
 
 // FoldRun applies an event to the run's own fields.
 func FoldRun(run *repo.ScrapeRun, ev Event) {
+	p := readPasses(run)
+	foldRun(run, p, ev)
+	p.apply(run)
+}
+
+// foldRun applies an event to the run, noting run-level events in p; the
+// caller applies p once the batch is folded.
+func foldRun(run *repo.ScrapeRun, p *Passes, ev Event) {
 	t := ev.Time()
+	// The run started with the first thing it sent: the first pass's
+	// run.started. A later pass's run.started never moves it.
 	if run.StartedAt == nil || t.Before(*run.StartedAt) {
 		run.StartedAt = ptr(t)
 	}
@@ -34,23 +44,17 @@ func FoldRun(run *repo.ScrapeRun, ev Event) {
 	if ev.Seq > run.LastSeq {
 		run.LastSeq = ev.Seq
 	}
+	run.Events++
 	switch ev.Ev {
 	case EvRunStarted:
-		run.StartedAt = ptr(t)
 		run.Workers = ev.Workers
 		if run.Command == "" {
 			run.Command = ev.Command
 		}
-	case EvRunSummary:
-		run.EndedAt = ptr(t)
-		run.Deduped = ev.Deduped
 	case EvRunExpected:
-		if ev.Seq > run.ExpectedSeq {
-			run.Expected = ptr(max(ev.Expected, 0))
-			run.ExpectedMore = ev.More
-			run.ExpectedSeq = ev.Seq
-		}
+		run.ExpectedSeq = max(run.ExpectedSeq, ev.Seq)
 	}
+	p.note(ev)
 }
 
 // placeholder stands in for an item whose item.queued has not been folded
@@ -236,8 +240,9 @@ func FoldItem(runName string, item *repo.ScrapeRunItem, ev Event, parent *repo.S
 func FoldBatch(run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events []Event) []*repo.ScrapeRunItem {
 	touched := map[string]bool{}
 	var order []string
+	passes := readPasses(run)
 	for _, ev := range events {
-		FoldRun(run, ev)
+		foldRun(run, passes, ev)
 		if ev.ID == "" {
 			continue
 		}
@@ -251,6 +256,7 @@ func FoldBatch(run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events
 			order = append(order, ev.ID)
 		}
 	}
+	passes.apply(run)
 	out := make([]*repo.ScrapeRunItem, 0, len(order))
 	for _, id := range order {
 		out = append(out, items[id])

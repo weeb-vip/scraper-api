@@ -35,12 +35,17 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	finishedAt := run.FinishedAt
-	if finishedAt == nil && run.Archived {
-		// The Job is gone without a recorded end: it is not coming back.
-		finishedAt = &run.CreatedAt
+	job := scrape_progress.JobState{
+		FinishedAt: run.FinishedAt,
+		Running:    run.Status == scrape_jobs.StatusRunning || run.Status == scrape_jobs.StatusPending,
+		CreatedAt:  run.CreatedAt,
 	}
-	summary, err := h.progress.Summary(r.Context(), run.Name, finishedAt)
+	if job.FinishedAt == nil && run.Archived {
+		// The Job is gone without a recorded end: it is not coming back.
+		job.FinishedAt = &run.CreatedAt
+		job.Running = false
+	}
+	summary, err := h.progress.Summary(r.Context(), run.Name, job)
 	if err != nil {
 		writeError(w, r, err)
 		return

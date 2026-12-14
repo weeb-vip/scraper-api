@@ -23,9 +23,9 @@ var ErrInvalid = errors.New("invalid progress query")
 type ScrapeProgressServiceImpl interface {
 	// Apply folds a batch of events, in the order given.
 	Apply(ctx context.Context, events []Event) error
-	// Summary is the run page's header numbers and chart. finishedAt is when
-	// the Job finished, if it has; nil while it runs.
-	Summary(ctx context.Context, name string, finishedAt *time.Time) (*Summary, error)
+	// Summary is the run page's header numbers and chart, given what
+	// Kubernetes says of the run's Job.
+	Summary(ctx context.Context, name string, job JobState) (*Summary, error)
 	Items(ctx context.Context, name string, req ItemsRequest) (*ItemsPage, error)
 	Item(ctx context.Context, name, id string) (*ItemDetail, error)
 	// Changes is what changed after sinceSeq, for the live stream.
@@ -76,6 +76,19 @@ func (s *ScrapeProgressService) Apply(ctx context.Context, events []Event) error
 	return nil
 }
 
+// JobState is what the run's Job says, which the events alone cannot: a
+// run.summary ends a pass, and only the Job knows whether another follows.
+type JobState struct {
+	// FinishedAt is when the Job finished, if it has.
+	FinishedAt *time.Time
+	// Running: the Job is pending or running. Its run is then never
+	// reported finished, whatever its events say.
+	Running bool
+	// CreatedAt is when the Job was made: the run's start when its events
+	// do not say.
+	CreatedAt time.Time
+}
+
 // KindCounts is one kind's counts.
 type KindCounts struct {
 	Kind string `json:"kind"`
@@ -105,6 +118,10 @@ type Summary struct {
 	Eta              Eta     `json:"eta"`
 	// Deduped is how many repeat voice actors the scraper did not queue.
 	Deduped int `json:"deduped"`
+	// PassesStarted and PassesEnded count the scraper's passes (processes)
+	// in the run that sent run.started and run.summary.
+	PassesStarted int `json:"passesStarted"`
+	PassesEnded   int `json:"passesEnded"`
 	// Expected is how many items the run expects in all, when its scraper
 	// could say (an AniList sync); absent otherwise. ExpectedMore: it can
 	// still grow, so it is a floor ("at least").
@@ -116,7 +133,7 @@ type Summary struct {
 
 var kindOrder = map[string]int{"season": 0, "listing": 1, "anime": 2, "manga": 3, "cast": 4, "manga_cast": 5, "episodes": 6, "character": 7, "person": 8, "anilist": 9, "mangadex": 10, "mangaupdates": 11}
 
-func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finishedAt *time.Time) (*Summary, error) {
+func (s *ScrapeProgressService) Summary(ctx context.Context, name string, job JobState) (*Summary, error) {
 	run, err := s.Repository.GetRun(ctx, name)
 	if err != nil {
 		return nil, err
@@ -126,8 +143,9 @@ func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finish
 		return out, nil
 	}
 	out.HasEvents = true
-	out.StartedAt, out.LastEventAt, out.EndedAt = utc(run.StartedAt), utc(run.LastEventAt), utc(run.EndedAt)
+	out.StartedAt, out.LastEventAt = utc(run.StartedAt), utc(run.LastEventAt)
 	out.Workers, out.Deduped, out.LastSeq = run.Workers, run.Deduped, run.LastSeq
+	out.PassesStarted, out.PassesEnded = run.PassesStarted, run.PassesEnded
 	out.Expected, out.ExpectedMore = run.Expected, run.ExpectedMore
 
 	counts, err := s.Repository.StateCounts(ctx, []string{name})
@@ -150,16 +168,24 @@ func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finish
 	sort.Slice(out.ByKind, func(i, j int) bool { return kindOrder[out.ByKind[i].Kind] < kindOrder[out.ByKind[j].Kind] })
 
 	// The run's "now": the present while it runs, its end once it has ended.
+	// A run whose Job still runs has not ended, whatever its events say: a
+	// run.summary ends a pass, and another may follow.
 	end := s.now().UTC()
-	ended := run.EndedAt != nil || finishedAt != nil
-	if run.EndedAt != nil {
+	ended := !job.Running && (run.EndedAt != nil || job.FinishedAt != nil)
+	if ended && run.EndedAt != nil {
 		end = *run.EndedAt
-	} else if finishedAt != nil && run.LastEventAt != nil {
+		out.EndedAt = utc(run.EndedAt)
+	} else if ended && run.LastEventAt != nil {
 		// The pod went without a summary (killed, OOM): end at its last word.
 		end = *run.LastEventAt
 	}
 	out.Live = !ended
-	start := run.StartedAt.UTC()
+	// From the run's first event; the Job's creation when that is unknown.
+	start := job.CreatedAt.UTC()
+	if run.StartedAt != nil {
+		start = run.StartedAt.UTC()
+	}
+	out.StartedAt = &start
 	end = end.UTC()
 	if end.Before(start) {
 		end = start

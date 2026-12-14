@@ -31,10 +31,22 @@ type ScrapeRun struct {
 	Expected     *int
 	ExpectedMore bool
 	ExpectedSeq  int64
-	Status       string
-	Reason       string
-	FinishedAt   *time.Time
-	UpdatedAt    time.Time
+	// Passes is the run's run.started, run.summary and run.expected events,
+	// as JSON (see scrape_progress.Passes): a run can be several passes of
+	// the scraper, each with its own. NULL for a run recorded before. The
+	// fold derives EndedAt, Deduped and Expected from it, and counts the
+	// passes started and ended.
+	Passes        *string `gorm:"type:jsonb"`
+	PassesStarted int
+	PassesEnded   int
+	// Events is how many events the fold has applied (redeliveries count
+	// again): the run's size, which seq no longer says once it is seeded
+	// from the clock.
+	Events     int64
+	Status     string
+	Reason     string
+	FinishedAt *time.Time
+	UpdatedAt  time.Time
 }
 
 func (ScrapeRun) TableName() string { return "scrape_run" }
