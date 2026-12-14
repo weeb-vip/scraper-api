@@ -34,6 +34,15 @@ const (
 	// KindAniList syncs titles from AniList's API into the catalogue (the Go
 	// scraper's `sync anilist`); it does not touch MAL.
 	KindAniList Kind = "anilist"
+	// KindMangaDex matches MangaDex manga to our works (`sync mangadex`); it
+	// never creates a title. Started only through a scrape request.
+	KindMangaDex Kind = "mangadex"
+	// KindTVDB runs the TheTVDB sync CronJob's command (scraper-api's own
+	// `sync`), optionally with --derive-all. Started only through a request.
+	KindTVDB Kind = "tvdb"
+	// KindMangaUpdates refreshes the MangaUpdates series sync mangadex tied
+	// to our works (`sync mangaupdates`). Started only through a scrape request.
+	KindMangaUpdates Kind = "mangaupdates"
 )
 
 // AniListMode is which titles an AniList sync fetches.
@@ -46,6 +55,13 @@ const (
 	AniListIDs AniListMode = "ids"
 	// AniListUpdated syncs what AniList changed in a recent window.
 	AniListUpdated AniListMode = "updated"
+	// AniListYear syncs the titles that started in Year (--year).
+	AniListYear AniListMode = "year"
+	// AniListAll walks AniList's whole catalogue of the kind (--all).
+	AniListAll AniListMode = "all"
+	// AniListFromCatalog looks up our own MAL ids on AniList (--from-catalog):
+	// only titles not yet matched, unless IncludeMatched.
+	AniListFromCatalog AniListMode = "fromCatalog"
 )
 
 // Scope narrows an anime or manga re-scrape.
@@ -80,6 +96,12 @@ const (
 	// and 50 titles a page, even this many takes an hour or so.
 	maxSyncLimit = 50000
 	maxSyncHours = maxDays * 24
+)
+
+// The years a season or year scope takes: see checkYear.
+const (
+	minYear       = 1917
+	maxYearsAhead = 2
 )
 
 // ErrInvalidTrigger wraps every validation failure, so the HTTP layer can tell
@@ -123,8 +145,9 @@ type TriggerRequest struct {
 	// run's summary line.
 	RetryOf string `json:"retryOf,omitempty"`
 
-	// anilist: which titles (season, ids or updated). season uses Season and
-	// Year; ids uses Titles (AniList ids or URLs); updated uses UpdatedSince.
+	// anilist: which titles (season, ids, updated, all or fromCatalog).
+	// season uses Season and Year; ids uses Titles (AniList ids or URLs);
+	// updated uses UpdatedSince; fromCatalog uses IncludeMatched.
 	// Target is anime or manga (empty = anime).
 	Mode AniListMode `json:"mode,omitempty"`
 	// anilist updated: a window back from now, "7d" or "12h".
@@ -133,6 +156,8 @@ type TriggerRequest struct {
 	DryRun bool `json:"dryRun,omitempty"`
 	// anilist: sync at most this many titles (0 = no cap).
 	Limit int `json:"limit,omitempty"`
+	// anilist fromCatalog: every MAL id of ours, matched to AniList or not.
+	IncludeMatched bool `json:"includeMatched,omitempty"`
 
 	// Puppeteer concurrency; defaults to 1, which is what the scheduled
 	// jobs use to stay under MAL's rate limit.
@@ -152,11 +177,20 @@ type JobPlan struct {
 	// Command and Args replace the container's; both nil keeps the CronJob's.
 	Command []string
 	Args    []string
+	// ExtraArgs are added after the CronJob's own args (Command and Args nil).
+	ExtraArgs []string
+	// Steps, with ScraperCLI, are several scraper CLI runs one after another
+	// in one pod (each must succeed for the next to start); Args is unused.
+	Steps [][]string
 	// ScraperCLI means Args are scraper CLI arguments (subcommand first), to
 	// run with whichever scraper the CronJob's image holds.
 	ScraperCLI bool
 	// Summary is a one-line description shown in the run list.
 	Summary string
+	// Source and Note, for a scrape request's run: the registry source
+	// that planned it, and what its scope does there.
+	Source string
+	Note   string
 	// Scraper marks a run that crawls MAL, which only one should do at a time.
 	Scraper bool
 	// GoOnly: Args exist only in the Go scraper's CLI, so the run is refused
@@ -168,6 +202,11 @@ type JobPlan struct {
 type Catalogue struct {
 	// ScraperCronJob supplies the anime_scraper pod for every MAL scrape.
 	ScraperCronJob string
+	// TVDBCronJob is the TheTVDB sync, which the TheTVDB source runs.
+	TVDBCronJob string
+	// AniListCronJob is the scheduled AniList sync: an AniList run waits for
+	// its Jobs, and running it as-is waits for AniList runs.
+	AniListCronJob string
 	// RunnableCronJobs may be started as-is with KindCronJob.
 	RunnableCronJobs []string
 	// ScraperCronJobs are the CronJobs that crawl MAL, for the one-at-a-time rule.
@@ -365,7 +404,8 @@ var (
 )
 
 // planAniList runs the Go scraper's `sync anilist`: one season's anime,
-// chosen AniList titles, or what AniList changed recently.
+// chosen AniList titles, what AniList changed recently, its whole catalogue
+// (--all), or our own titles looked up by MAL id (--from-catalog).
 func (c Catalogue) planAniList(req TriggerRequest) (JobPlan, error) {
 	media := strings.ToLower(strings.TrimSpace(req.Target))
 	if media == "" {
@@ -412,8 +452,27 @@ func (c Catalogue) planAniList(req TriggerRequest) (JobPlan, error) {
 		}
 		args = append(args, "--updated-since", window)
 		summary = "updated in " + text + " · " + media
+	case AniListYear:
+		if err := c.checkYear(req.Year); err != nil {
+			return JobPlan{}, err
+		}
+		args = append(args, "--year", strconv.Itoa(req.Year))
+		summary = fmt.Sprintf("%s starting in %d", media, req.Year)
+	case AniListAll:
+		args = append(args, "--all")
+		summary = "all " + media
+	case AniListFromCatalog:
+		args = append(args, "--from-catalog")
+		summary = "our " + media + ", not yet matched"
+		if req.IncludeMatched {
+			args = append(args, "--include-matched")
+			summary = "all our " + media
+		}
 	default:
-		return JobPlan{}, invalid("mode must be season, ids or updated")
+		return JobPlan{}, invalid("mode must be season, year, ids, updated, all or fromCatalog")
+	}
+	if req.IncludeMatched && req.Mode != AniListFromCatalog {
+		return JobPlan{}, invalid("includeMatched is for mode fromCatalog only")
 	}
 
 	if req.Limit > 0 {
@@ -632,8 +691,8 @@ func (c Catalogue) checkYear(year int) error {
 	}
 	// MAL's seasons start in 1917; the next year's seasons are announced
 	// well ahead, so allow up to two years out.
-	if year < 1917 || year > now().UTC().Year()+2 {
-		return invalid("year must be between 1917 and %d", now().UTC().Year()+2)
+	if year < minYear || year > now().UTC().Year()+maxYearsAhead {
+		return invalid("year must be between %d and %d", minYear, now().UTC().Year()+maxYearsAhead)
 	}
 	return nil
 }
@@ -765,6 +824,39 @@ func isGoScraper(image string) bool {
 		name = name[:i]
 	}
 	return name[strings.LastIndex(name, "/")+1:] == goScraperImage
+}
+
+// scraperScript runs several scraper CLI calls in turn in one container,
+// through sh: each must succeed for the next to start.
+func scraperScript(image string, steps [][]string) (command, args []string) {
+	lines := make([]string, len(steps))
+	for i, step := range steps {
+		cmd, full := scraperCommand(image, step)
+		if isGoScraper(image) {
+			cmd = cmd[2:] // tini wraps the shell, not each step
+		}
+		lines[i] = shellJoin(append(append([]string{}, cmd...), full...))
+	}
+	script := strings.Join(lines, " && ")
+	if isGoScraper(image) {
+		return []string{"/sbin/tini", "--", "/bin/sh", "-c"}, []string{script}
+	}
+	return []string{"/bin/sh", "-c"}, []string{script}
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:=,@%+-]+$`)
+
+// shellJoin quotes each word for sh where it needs it.
+func shellJoin(words []string) string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		if shellSafe.MatchString(w) {
+			out[i] = w
+		} else {
+			out[i] = "'" + strings.ReplaceAll(w, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(out, " ")
 }
 
 // scraperCommand is how a container running image starts the scraper CLI with

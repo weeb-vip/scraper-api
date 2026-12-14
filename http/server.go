@@ -58,6 +58,8 @@ func mountScrapes(router *chi.Mux, conf config.Config) {
 	}
 	svc := scrape_jobs.NewScrapeJobService(client, cfg.Namespace, scrape_jobs.Catalogue{
 		ScraperCronJob:   cfg.ScraperCronJob,
+		TVDBCronJob:      cfg.TVDBCronJob,
+		AniListCronJob:   cfg.AniListCronJob,
 		RunnableCronJobs: splitList(cfg.RunnableCronJobs),
 		ScraperCronJobs:  splitList(cfg.ScraperCronJobs),
 	})

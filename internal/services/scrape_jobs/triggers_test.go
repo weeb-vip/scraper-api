@@ -13,7 +13,9 @@ import (
 func testCatalogue() Catalogue {
 	return Catalogue{
 		ScraperCronJob:   "anime-scraper",
-		RunnableCronJobs: []string{"anime-scraper", "anime-scraper-yearly", "tvdb-sync"},
+		TVDBCronJob:      "tvdb-sync",
+		AniListCronJob:   "anime-scraper-anilist-sync",
+		RunnableCronJobs: []string{"anime-scraper", "anime-scraper-yearly", "tvdb-sync", "anime-scraper-anilist-sync"},
 		ScraperCronJobs:  []string{"anime-scraper", "anime-scraper-yearly"},
 		Now:              func() time.Time { return time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC) },
 	}
@@ -303,6 +305,24 @@ func TestPlanAniList(t *testing.T) {
 			summary: "AniList · updated in the last 1 hour · anime (dry run)",
 		},
 		{
+			name:    "whole catalogue, manga",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListAll, Target: "manga", Limit: 10},
+			args:    []string{"sync", "anilist", "--kind", "manga", "--all", "--limit", "10"},
+			summary: "AniList · all manga · at most 10",
+		},
+		{
+			name:    "our titles not yet matched",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListFromCatalog},
+			args:    []string{"sync", "anilist", "--kind", "anime", "--from-catalog"},
+			summary: "AniList · our anime, not yet matched",
+		},
+		{
+			name:    "all our titles",
+			req:     TriggerRequest{Kind: KindAniList, Mode: AniListFromCatalog, Target: "manga", IncludeMatched: true, DryRun: true},
+			args:    []string{"sync", "anilist", "--kind", "manga", "--from-catalog", "--include-matched", "--dry-run"},
+			summary: "AniList · all our manga (dry run)",
+		},
+		{
 			name:    "concurrency and data are ignored",
 			req:     TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "1d", Concurrency: 3, Data: []string{"main"}},
 			args:    []string{"sync", "anilist", "--kind", "anime", "--updated-since", "1d"},
@@ -334,7 +354,7 @@ func TestPlanAniListRejectsBadInput(t *testing.T) {
 		req  TriggerRequest
 	}{
 		{"no mode", TriggerRequest{Kind: KindAniList}},
-		{"bad mode", TriggerRequest{Kind: KindAniList, Mode: "all"}},
+		{"bad mode", TriggerRequest{Kind: KindAniList, Mode: "everything"}},
 		{"bad target", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Target: "novel", Titles: []string{"1"}}},
 		{"manga season", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Target: "manga", Season: "WINTER", Year: 2027}},
 		{"bad season", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Season: "AUTUMN", Year: 2027}},
@@ -351,6 +371,8 @@ func TestPlanAniListRejectsBadInput(t *testing.T) {
 		{"option smuggled as id", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: []string{"--endpoint=http://x"}}},
 		{"too many ids", TriggerRequest{Kind: KindAniList, Mode: AniListIDs, Titles: ids}},
 		{"no window", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated}},
+		{"season of manga", TriggerRequest{Kind: KindAniList, Mode: AniListSeason, Target: "manga", Season: "WINTER", Year: 2027}},
+		{"includeMatched outside fromCatalog", TriggerRequest{Kind: KindAniList, Mode: AniListAll, IncludeMatched: true}},
 		{"window without unit", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "7"}},
 		{"window in weeks", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "2w"}},
 		{"window zero", TriggerRequest{Kind: KindAniList, Mode: AniListUpdated, UpdatedSince: "0d"}},

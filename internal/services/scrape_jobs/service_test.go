@@ -2,6 +2,8 @@ package scrape_jobs
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -446,4 +449,297 @@ func TestAniListSyncAndMALScrapeDoNotBlockEachOther(t *testing.T) {
 	svc, _ = newService(goCronJob(), scheduledJob("anime-scraper-123", "anime-scraper", clock))
 	_, err = svc.Trigger(ctx, aniListSync, "a")
 	assert.NoError(t, err, "nor does a running MAL scrape hold up an AniList sync")
+}
+
+func tvdbCronJob() *batchv1.CronJob {
+	cron := cronJob("tvdb-sync", "")
+	c := &cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0]
+	c.Image = "harbor.floret.dev/weeb-vip/scraper-api:1.20.0"
+	c.Command, c.Args = []string{"./main"}, []string{"sync"}
+	return cron
+}
+
+func TestRequestStartsOneLabelledRunPerSource(t *testing.T) {
+	svc, client := newService(goCronJob())
+	ctx := context.Background()
+
+	res, err := svc.Request(ctx, ScrapeRequest{
+		Media:   MediaAnime,
+		Scope:   ScopeRequest{Type: TitlesSeason, Season: "WINTER", Year: 2027},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "anilist"}},
+	}, "admin@example.com")
+	require.NoError(t, err)
+	assert.Regexp(t, `^req-20261212-100000-[0-9a-f]{6}$`, res.ID)
+	require.Len(t, res.Runs, 2)
+	assert.Equal(t, "seasonal", res.Runs[0].Kind)
+	assert.Equal(t, "Anime · Winter 2027 · MyAnimeList", res.Runs[0].Summary)
+	assert.Equal(t, "anilist", res.Runs[1].Kind)
+	assert.Equal(t, "Anime · Winter 2027 · AniList", res.Runs[1].Summary)
+	for _, run := range res.Runs {
+		assert.Equal(t, res.ID, run.Request)
+		assert.Equal(t, "admin@example.com", run.TriggeredBy)
+		job, err := client.BatchV1().Jobs(ns).Get(ctx, run.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, res.ID, job.Labels[labelRequest])
+	}
+
+	runs, err := svc.List(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	assert.Equal(t, res.ID, runs[0].Request, "the list knows the group")
+}
+
+func TestRequestStartsNothingWhenOneSourceIsBusy(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob(), scheduledJob("anime-scraper-123", "anime-scraper", clock))
+	req := ScrapeRequest{
+		Media:   MediaAnime,
+		Scope:   ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "anilist"}, {ID: "mal"}},
+	}
+	_, err := svc.Request(ctx, req, "a")
+	require.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "anime-scraper-123")
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Len(t, jobs.Items, 1, "the AniList run was not started either")
+
+	req.Force = true
+	res, err := svc.Request(ctx, req, "a")
+	require.NoError(t, err)
+	assert.Len(t, res.Runs, 2)
+}
+
+func TestRequestAPISyncsWaitOnlyForTheirOwnSource(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newService(goCronJob(), scheduledJob("anime-scraper-123", "anime-scraper", clock))
+	manga := func(id string) ScrapeRequest {
+		return ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog}, Sources: []SourceSelection{{ID: id}}}
+	}
+	first, err := svc.Request(ctx, manga("mangadex"), "a")
+	require.NoError(t, err, "a MAL scrape does not hold up MangaDex")
+	_, err = svc.Request(ctx, manga("mangaupdates"), "a")
+	require.NoError(t, err, "nor does MangaDex hold up MangaUpdates")
+	_, err = svc.Request(ctx, manga("mangadex"), "a")
+	require.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "MangaDex sync "+first.Runs[0].Name)
+}
+
+func TestRequestMALEverythingCollectsThenScrapes(t *testing.T) {
+	ctx := context.Background()
+	req := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesAll}, Sources: []SourceSelection{{ID: "mal"}}}
+
+	svc, client := newService(goCronJob())
+	res, err := svc.Request(ctx, req, "a")
+	require.NoError(t, err)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, res.Runs[0].Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"/sbin/tini", "--", "/bin/sh", "-c"}, c.Command)
+	assert.Equal(t, []string{"anime-scraper collect --site myanimelist --headless --limit 1 && " +
+		"anime-scraper scrape --site myanimelist --headless --limit 1"}, c.Args)
+	assert.Equal(t, "true", job.Spec.Template.Labels[labelPod], "a MAL scrape: spread across nodes")
+
+	svc, client = newService(cronJob("anime-scraper", "node /usr/src/app/main.js scrape new"))
+	res, err = svc.Request(ctx, req, "a")
+	require.NoError(t, err)
+	job, err = client.BatchV1().Jobs(ns).Get(ctx, res.Runs[0].Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c = job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"/bin/sh", "-c"}, c.Command)
+	assert.Equal(t, []string{"node /usr/src/app/main.js collect --site myanimelist --headless --limit 1 && " +
+		"node /usr/src/app/main.js scrape --site myanimelist --headless --limit 1"}, c.Args)
+}
+
+func TestShellJoinQuotes(t *testing.T) {
+	assert.Equal(t, `a --x=1 'two words' 'it'\''s'`, shellJoin([]string{"a", "--x=1", "two words", "it's"}))
+}
+
+func TestRequestTVDBRunsItsCronJobWithItsArgs(t *testing.T) {
+	ctx := context.Background()
+	req := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "tvdb", Options: opts("deriveAll", true)}}}
+
+	svc, client := newService(goCronJob(), tvdbCronJob())
+	res, err := svc.Request(ctx, req, "a")
+	require.NoError(t, err)
+	assert.Equal(t, "tvdb", res.Runs[0].Kind)
+	assert.Equal(t, "tvdb-sync", res.Runs[0].CronJob)
+	job, err := client.BatchV1().Jobs(ns).Get(ctx, res.Runs[0].Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	c := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"./main"}, c.Command)
+	assert.Equal(t, []string{"sync", "--derive-all"}, c.Args)
+	cron, _ := client.BatchV1().CronJobs(ns).Get(ctx, "tvdb-sync", metav1.GetOptions{})
+	assert.Equal(t, []string{"sync"}, cron.Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args, "CronJob untouched")
+
+	svc, _ = newService(goCronJob(), tvdbCronJob(), scheduledJob("tvdb-sync-123", "tvdb-sync", clock))
+	_, err = svc.Request(ctx, req, "a")
+	require.ErrorIs(t, err, ErrBusy, "the nightly tvdb-sync is running")
+	assert.Contains(t, err.Error(), "TheTVDB sync tvdb-sync-123")
+}
+
+func TestPreviewPlansWithoutStarting(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob())
+	runs, err := svc.Preview(ctx, ScrapeRequest{
+		Media:   MediaManga,
+		Scope:   ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "mangaupdates", Options: opts("limit", 500)}},
+	})
+	require.NoError(t, err)
+	require.Len(t, runs, 2)
+	assert.Equal(t, PlannedRun{
+		Source: "mal", Kind: "manga", Summary: "Manga · Titles we have · MyAnimeList",
+		Command:   []string{"/sbin/tini", "--", "anime-scraper", "scrape", "manga", "--headless", "--limit", "1"},
+		Note:      "Re-scrapes every manga page we have a link for: days of crawling.",
+		Exclusive: true,
+	}, runs[0])
+	assert.Equal(t, []string{"/sbin/tini", "--", "anime-scraper", "sync", "mangaupdates", "--limit", "500"}, runs[1].Command)
+	assert.False(t, runs[1].Exclusive)
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Empty(t, jobs.Items)
+
+	_, err = svc.Preview(ctx, ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesSeason}, Sources: []SourceSelection{{ID: "anilist"}}})
+	assert.ErrorIs(t, err, ErrInvalidTrigger)
+}
+
+func TestMissingCronJobIsTheRequestsFault(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob()) // no tvdb-sync
+	req := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "tvdb"}}}
+	_, err := svc.Request(ctx, req, "a")
+	require.ErrorIs(t, err, ErrInvalidTrigger)
+	assert.Contains(t, err.Error(), "CronJob tvdb-sync does not exist")
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Empty(t, jobs.Items, "nothing started")
+
+	runs, err := svc.Preview(ctx, req)
+	require.NoError(t, err, "the preview keeps the other plans")
+	require.Len(t, runs, 2)
+	assert.NotEmpty(t, runs[0].Command)
+	assert.Empty(t, runs[0].Error)
+	assert.Empty(t, runs[1].Command)
+	assert.Equal(t, "CronJob tvdb-sync does not exist in "+ns, runs[1].Error)
+	assert.Equal(t, "Anime · Titles we have · TheTVDB", runs[1].Summary)
+}
+
+func TestRequestUndoesAPartialStart(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob())
+	creates := 0
+	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		if creates == 2 {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd is down"))
+		}
+		return false, nil, nil
+	})
+	_, err := svc.Request(ctx, ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "anilist"}}}, "a")
+	var start *StartError
+	require.ErrorAs(t, err, &start)
+	assert.Equal(t, "AniList", start.Source)
+	assert.Equal(t, 1, start.Deleted)
+	assert.Empty(t, start.Kept)
+	assert.Contains(t, err.Error(), "could not start the AniList run")
+	assert.Contains(t, err.Error(), "the 1 run(s) it had started were removed")
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Empty(t, jobs.Items, "the MAL run was deleted")
+	for _, a := range client.Actions() {
+		if d, ok := a.(k8stesting.DeleteAction); ok {
+			assert.Equal(t, "jobs", d.GetResource().Resource)
+		}
+	}
+}
+
+func TestRequestNamesRunsItCouldNotUndo(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob())
+	creates := 0
+	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		if creates == 3 {
+			return true, nil, errors.New("quota exceeded")
+		}
+		return false, nil, nil
+	})
+	client.PrependReactor("delete", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.HasPrefix(a.(k8stesting.DeleteAction).GetName(), "scrape-mangadex-") {
+			return true, nil, errors.New("forbidden")
+		}
+		return false, nil, nil
+	})
+	_, err := svc.Request(ctx, ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mangadex"}, {ID: "anilist"}, {ID: "mangaupdates"}}}, "a")
+	var start *StartError
+	require.ErrorAs(t, err, &start)
+	assert.Equal(t, "MangaUpdates", start.Source)
+	assert.Equal(t, 1, start.Deleted)
+	require.Len(t, start.Kept, 1)
+	assert.Contains(t, err.Error(), "could not be removed: "+start.Kept[0])
+}
+
+func TestRequestChecksBusyWithOneList(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob(), tvdbCronJob())
+	_, err := svc.Request(ctx, ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "anilist"}, {ID: "tvdb"}}}, "a")
+	require.NoError(t, err)
+	lists := 0
+	for _, a := range client.Actions() {
+		if a.GetVerb() == "list" && a.GetResource().Resource == "jobs" {
+			lists++
+		}
+	}
+	assert.Equal(t, 1, lists)
+}
+
+func anilistCronJob() *batchv1.CronJob {
+	cron := goCronJob()
+	cron.Name = "anime-scraper-anilist-sync"
+	return cron
+}
+
+func TestSyncsWaitForTheirCronJobAndTheOtherWayRound(t *testing.T) {
+	ctx := context.Background()
+	tvdb := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog}, Sources: []SourceSelection{{ID: "tvdb"}}}
+	anilist := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesAll}, Sources: []SourceSelection{{ID: "anilist"}}}
+
+	// Running tvdb-sync as-is during a TheTVDB request.
+	svc, _ := newService(goCronJob(), tvdbCronJob(), anilistCronJob())
+	res, err := svc.Request(ctx, tvdb, "a")
+	require.NoError(t, err)
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindCronJob, CronJob: "tvdb-sync"}, "a")
+	require.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "TheTVDB sync "+res.Runs[0].Name)
+
+	// An AniList request, and the legacy AniList trigger, while the weekly
+	// AniList CronJob's Job runs.
+	svc, _ = newService(goCronJob(), anilistCronJob(), scheduledJob("anime-scraper-anilist-sync-29000000", "anime-scraper-anilist-sync", clock))
+	_, err = svc.Request(ctx, anilist, "a")
+	require.ErrorIs(t, err, ErrBusy)
+	assert.Contains(t, err.Error(), "AniList sync anime-scraper-anilist-sync-29000000")
+	_, err = svc.Trigger(ctx, aniListSync, "a")
+	require.ErrorIs(t, err, ErrBusy)
+
+	// Running the AniList CronJob as-is during an AniList request, and a
+	// second as-is run while the first one runs.
+	svc, _ = newService(goCronJob(), anilistCronJob())
+	_, err = svc.Request(ctx, anilist, "a")
+	require.NoError(t, err)
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindCronJob, CronJob: "anime-scraper-anilist-sync"}, "a")
+	require.ErrorIs(t, err, ErrBusy)
+
+	svc, _ = newService(goCronJob(), anilistCronJob())
+	_, err = svc.Trigger(ctx, TriggerRequest{Kind: KindCronJob, CronJob: "anime-scraper-anilist-sync"}, "a")
+	require.NoError(t, err)
+	_, err = svc.Request(ctx, anilist, "a")
+	require.ErrorIs(t, err, ErrBusy, "a manual run of the CronJob counts too")
+
+	// Other syncs and MAL are not held up by it.
+	svc, _ = newService(goCronJob(), anilistCronJob(), scheduledJob("anime-scraper-anilist-sync-29000000", "anime-scraper-anilist-sync", clock))
+	_, err = svc.Request(ctx, ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "mangadex"}}}, "a")
+	assert.NoError(t, err)
 }

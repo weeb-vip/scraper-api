@@ -24,6 +24,7 @@ import (
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_jobs"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_progress"
 	"go.uber.org/zap"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const (
@@ -46,6 +47,9 @@ func Router(svc scrape_jobs.ScrapeJobServiceImpl, progress scrape_progress.Scrap
 	r := chi.NewRouter()
 	r.Get("/", h.list)
 	r.Post("/", h.trigger)
+	r.Get("/sources", h.sources)
+	r.Post("/requests", h.request)
+	r.Post("/requests/preview", h.preview)
 	r.Get("/{name}", h.get)
 	r.Delete("/{name}", h.cancel)
 	r.Get("/{name}/logs", h.logs)
@@ -143,6 +147,59 @@ func (h *handler) trigger(w http.ResponseWriter, r *http.Request) {
 	logger.FromCtx(r.Context()).Info("scrape triggered",
 		zap.String("run", run.Name), zap.String("summary", run.Summary), zap.String("by", run.TriggeredBy))
 	writeJSON(w, http.StatusCreated, run)
+}
+
+// sources serves the scrape request's choices and the source registry the
+// admin panel draws its form from.
+func (h *handler) sources(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, scrape_jobs.Sources())
+}
+
+// decodeRequest reads a scrape request body, refusing unknown fields.
+func decodeRequest(w http.ResponseWriter, r *http.Request) (scrape_jobs.ScrapeRequest, bool) {
+	var req scrape_jobs.ScrapeRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
+		return req, false
+	}
+	return req, true
+}
+
+// preview says what a scrape request would start, starting nothing: the
+// form's "What this starts", so the panel never builds a command itself.
+func (h *handler) preview(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeRequest(w, r)
+	if !ok {
+		return
+	}
+	runs, err := h.svc.Preview(r.Context(), req)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// request starts a uniform scrape request: one run per source.
+func (h *handler) request(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeRequest(w, r)
+	if !ok {
+		return
+	}
+	result, err := h.svc.Request(r.Context(), req, triggeredBy(r))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	h.decorate(r, result.Runs)
+	for _, run := range result.Runs {
+		logger.FromCtx(r.Context()).Info("scrape triggered",
+			zap.String("request", result.ID), zap.String("run", run.Name),
+			zap.String("summary", run.Summary), zap.String("by", run.TriggeredBy))
+	}
+	writeJSON(w, http.StatusCreated, result)
 }
 
 func (h *handler) get(w http.ResponseWriter, r *http.Request) {
@@ -348,7 +405,23 @@ func triggeredBy(r *http.Request) string {
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
+	var start *scrape_jobs.StartError
 	switch {
+	case errors.As(err, &start):
+		// A request that failed part way: say which source, and that the
+		// runs it had started were removed. A name clash or a stale read
+		// is a conflict the panel can retry; anything else is ours.
+		status := http.StatusInternalServerError
+		if apierrors.IsAlreadyExists(start.Err) || apierrors.IsConflict(start.Err) {
+			status = http.StatusConflict
+		}
+		logger.FromCtx(r.Context()).Error("scrape request failed part way", zap.Error(err))
+		// The detail (cluster errors, Job names) stays in the log above.
+		msg := fmt.Sprintf("could not start the %s run; started runs were removed", start.Source)
+		if len(start.Kept) > 0 {
+			msg = fmt.Sprintf("could not start the %s run; some started runs could not be removed", start.Source)
+		}
+		writeJSON(w, status, map[string]any{"error": msg, "source": start.Source, "kept": start.Kept})
 	case errors.Is(err, scrape_jobs.ErrInvalidTrigger):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, scrape_jobs.ErrBusy):

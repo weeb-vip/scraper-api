@@ -43,6 +43,11 @@ type ScrapeConfig struct {
 	Namespace string `default:"weeb" env:"POD_NAMESPACE"`
 	// ScraperCronJob supplies the anime_scraper pod every MAL scrape runs in.
 	ScraperCronJob string `default:"anime-scraper" env:"SCRAPE_SCRAPER_CRONJOB"`
+	// TVDBCronJob is the TheTVDB sync a scrape request's TheTVDB source runs.
+	TVDBCronJob string `default:"tvdb-sync" env:"SCRAPE_TVDB_CRONJOB"`
+	// AniListCronJob is the scheduled AniList sync, for the one-AniList-sync-
+	// at-a-time rule.
+	AniListCronJob string `default:"anime-scraper-anilist-sync" env:"SCRAPE_ANILIST_CRONJOB"`
 	// RunnableCronJobs may be run as-is from the admin panel (comma-separated).
 	RunnableCronJobs string `default:"anime-scraper,anime-scraper-yearly,tvdb-sync" env:"SCRAPE_RUNNABLE_CRONJOBS"`
 	// ScraperCronJobs crawl MAL; only one MAL scrape runs at a time (comma-separated).
