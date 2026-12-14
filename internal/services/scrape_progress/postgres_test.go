@@ -265,6 +265,18 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 	assert.True(t, archived.Scheduled)
 	assert.True(t, archived.ReportsProgress)
 
+	// Saving meta without the flag keeps it.
+	require.NoError(t, svc.Repository.SaveRunMeta(ctx, []repo.ScrapeRun{{Name: "scrape-seasonal-1", Kind: "seasonal", Summary: "Season WINTER_2027", CreatedAt: t0}}))
+	archived, err = svc.ArchivedRun(ctx, "scrape-seasonal-1")
+	require.NoError(t, err)
+	assert.True(t, archived.ReportsProgress)
+	runs[0].Scheduled, runs[0].ReportsProgress = false, false
+	require.NoError(t, svc.Decorate(ctx, runs))
+	require.NoError(t, svc.Repository.SaveRunMeta(ctx, []repo.ScrapeRun{{Name: "scrape-seasonal-1", Kind: "seasonal", Summary: "Season WINTER_2027", CreatedAt: t0}}))
+	archived, err = svc.ArchivedRun(ctx, "scrape-seasonal-1")
+	require.NoError(t, err)
+	assert.False(t, archived.ReportsProgress, "a nil does not reset false either")
+
 	list, err := svc.Archived(ctx, nil, t0.Add(-time.Hour), 10)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
@@ -533,4 +545,54 @@ func TestPostgresQueuePositions(t *testing.T) {
 			assert.Equal(t, p, *it.QueuePosition, it.ID)
 		}
 	}
+}
+
+// The reports_progress migration fills the flag in for runs recorded before
+// it, and relabels kubectl runs of a CronJob that were recorded as scheduled.
+func TestPostgresReportsProgressBackfill(t *testing.T) {
+	svc, gdb := testService(t)
+	ctx := context.Background()
+	m := migrations[len(migrations)-1]
+	down, err := os.ReadFile("../../../db/migrations/" + m + ".down.sql")
+	require.NoError(t, err)
+	require.NoError(t, gdb.Exec(string(down)).Error)
+
+	require.NoError(t, gdb.Exec(`INSERT INTO scrape_run (name, kind, summary, triggered_by, cron_job, scheduled, status, last_seq, started_at) VALUES
+		('reported', 'seasonal', 'Season', 'me', 'anime-scraper', false, 'succeeded', 40, now()),
+		('silent', 'cronjob', 'Scheduled run of anime-scraper-anilist-sync', '', 'anime-scraper-anilist-sync', true, 'succeeded', 0, NULL),
+		('still-running', 'seasonal', 'Season', 'me', 'anime-scraper', false, '', 0, NULL),
+		('anime-scraper-anilist-sync-29953440', 'cronjob', 'Scheduled run of anime-scraper-anilist-sync', '', 'anime-scraper-anilist-sync', true, 'succeeded', 0, NULL),
+		('anime-scraper-anilist-all-20261213', 'cronjob', 'Scheduled run of anime-scraper-anilist-sync', '', 'anime-scraper-anilist-sync', true, 'failed', 0, NULL),
+		('only-items', 'seasonal', 'Season', 'me', 'anime-scraper', false, 'failed', 0, NULL)`).Error)
+	require.NoError(t, gdb.Exec(`INSERT INTO scrape_run_item (run_name, id, kind, path, state, queued_at) VALUES ('only-items', 'a', 'anime', 'a', 'queued', now())`).Error)
+
+	up, err := os.ReadFile("../../../db/migrations/" + m + ".up.sql")
+	require.NoError(t, err)
+	require.NoError(t, gdb.Exec(string(up)).Error)
+
+	get := func(name string) repo.ScrapeRun {
+		runs, err := svc.Repository.GetRuns(ctx, []string{name})
+		require.NoError(t, err)
+		require.Contains(t, runs, name)
+		return *runs[name]
+	}
+	flag := func(name string) *bool { return get(name).ReportsProgress }
+
+	assert.Equal(t, ptr(true), flag("reported"))
+	assert.Equal(t, ptr(false), flag("silent"))
+	assert.Nil(t, flag("still-running"), "not finished: it may yet report")
+	assert.Nil(t, flag("only-items"), "it has items, whatever last_seq says")
+	assert.Equal(t, ptr(false), flag("anime-scraper-anilist-all-20261213"))
+
+	sched := get("anime-scraper-anilist-sync-29953440")
+	assert.True(t, sched.Scheduled, "a name the CronJob controller gives")
+	assert.Equal(t, "Scheduled run of anime-scraper-anilist-sync", sched.Summary)
+
+	manual := get("anime-scraper-anilist-all-20261213")
+	assert.False(t, manual.Scheduled)
+	assert.Equal(t, "Manual run of anime-scraper-anilist-sync", manual.Summary)
+	assert.Equal(t, "kubectl", manual.TriggeredBy)
+
+	silent := get("silent")
+	assert.False(t, silent.Scheduled, "silent is not a controller name either")
 }

@@ -52,6 +52,10 @@ type ScrapeConfig struct {
 	RunnableCronJobs string `default:"anime-scraper,anime-scraper-yearly,tvdb-sync" env:"SCRAPE_RUNNABLE_CRONJOBS"`
 	// ScraperCronJobs crawl MAL; only one MAL scrape runs at a time (comma-separated).
 	ScraperCronJobs string `default:"anime-scraper,anime-scraper-yearly" env:"SCRAPE_SCRAPER_CRONJOBS"`
+	// ProgressConfigMaps are the ConfigMaps known to carry the scraper's
+	// NATSURL: a Job that gets its env from one (whole, unprefixed) has it.
+	// scraper-api cannot read ConfigMaps, so this says what they hold.
+	ProgressConfigMaps string `default:"anime-scraper-configmap,anime-scraper-yearly-configmap,anime-scraper-anilist-sync-configmap" env:"SCRAPE_PROGRESS_CONFIGMAPS"`
 }
 
 type AppConfig struct {

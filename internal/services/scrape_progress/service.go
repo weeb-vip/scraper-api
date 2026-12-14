@@ -452,7 +452,7 @@ func metaOf(run scrape_jobs.Run) repo.ScrapeRun {
 		TriggeredBy:     run.TriggeredBy,
 		CronJob:         run.CronJob,
 		Scheduled:       run.Scheduled,
-		ReportsProgress: run.ReportsProgress,
+		ReportsProgress: &run.ReportsProgress,
 		Command:         strings.Join(run.Command, " "),
 		Pod:             run.Pod,
 		CreatedAt:       run.CreatedAt,
@@ -467,11 +467,23 @@ func metaOf(run scrape_jobs.Run) repo.ScrapeRun {
 
 func metaChanged(rec repo.ScrapeRun, meta repo.ScrapeRun) bool {
 	return rec.Summary != meta.Summary || rec.Kind != meta.Kind || rec.TriggeredBy != meta.TriggeredBy ||
-		rec.Scheduled != meta.Scheduled || rec.ReportsProgress != meta.ReportsProgress ||
+		rec.Scheduled != meta.Scheduled || progressChanged(rec.ReportsProgress, meta.ReportsProgress) ||
 		(meta.Pod != "" && rec.Pod != meta.Pod) ||
 		(meta.Status != "" && rec.Status != meta.Status) ||
 		(meta.Command != "" && rec.Command != meta.Command) ||
 		!rec.CreatedAt.Equal(meta.CreatedAt)
+}
+
+// progressChanged: meta says something about reporting that rec does not.
+// A nil meta says nothing.
+func progressChanged(rec, meta *bool) bool {
+	return meta != nil && (rec == nil || *rec != *meta)
+}
+
+// reportsProgress reads a recorded run's flag; unknown is read as reporting,
+// as the run page did before runs said.
+func reportsProgress(rec repo.ScrapeRun) bool {
+	return rec.ReportsProgress == nil || *rec.ReportsProgress
 }
 
 func (s *ScrapeProgressService) archivedRun(rec repo.ScrapeRun, c *Counts) scrape_jobs.Run {
@@ -482,7 +494,7 @@ func (s *ScrapeProgressService) archivedRun(rec repo.ScrapeRun, c *Counts) scrap
 		CronJob:         rec.CronJob,
 		Scheduled:       rec.Scheduled,
 		TriggeredBy:     rec.TriggeredBy,
-		ReportsProgress: rec.ReportsProgress,
+		ReportsProgress: reportsProgress(rec),
 		Status:          scrape_jobs.Status(rec.Status),
 		Reason:          rec.Reason,
 		CreatedAt:       rec.CreatedAt,

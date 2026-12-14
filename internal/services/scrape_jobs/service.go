@@ -872,7 +872,7 @@ func (s *ScrapeJobService) toRun(job batchv1.Job, pod *corev1.Pod) Run {
 		TriggeredBy:     job.Annotations[annoTriggeredBy],
 		CreatedAt:       job.CreationTimestamp.Time,
 		Status:          StatusPending,
-		ReportsProgress: reportsProgress(job.Spec.Template.Spec),
+		ReportsProgress: reportsProgress(job.Spec.Template.Spec, s.catalogue.ProgressConfigMaps),
 	}
 	if run.CronJob == "" {
 		run.CronJob = owningCronJob(job)
@@ -880,13 +880,19 @@ func (s *ScrapeJobService) toRun(job batchv1.Job, pod *corev1.Pod) Run {
 		if job.Annotations[annoInstantiate] == "manual" {
 			// `kubectl create job --from=cronjob/...`: a run of the CronJob,
 			// but not one its schedule started.
-			run.Summary = "Manual run of " + run.CronJob
+			run.Summary = "Manual run"
+			if run.CronJob != "" {
+				run.Summary += " of " + run.CronJob
+			}
 			if run.TriggeredBy == "" {
 				run.TriggeredBy = triggeredByKubectl
 			}
 		} else {
 			run.Scheduled = true
-			run.Summary = "Scheduled run of " + run.CronJob
+			run.Summary = "Scheduled run"
+			if run.CronJob != "" {
+				run.Summary += " of " + run.CronJob
+			}
 		}
 	}
 	if cs := job.Spec.Template.Spec.Containers; len(cs) > 0 {
@@ -965,31 +971,54 @@ func waitingReason(pod corev1.Pod) string {
 // reportsProgress is true when a container of the pod has what the scraper
 // needs to send progress events: SCRAPE_RUN and NATSURL. SCRAPE_RUN is what
 // sets the runs apart -- the scrape CronJobs all get NATSURL from their
-// ConfigMap, but only those that set SCRAPE_RUN report. NATSURL may come from
-// an envFrom ConfigMap or Secret, which this service has no right to read, so
-// an envFrom counts as having it; a NATSURL set empty in env does not.
-func reportsProgress(spec corev1.PodSpec) bool {
+// ConfigMap, but only those that set SCRAPE_RUN report.
+//
+// A variable counts as set when the container's env sets it, or, failing
+// that, when an envFrom source known to carry it does: a ConfigMap, taken
+// whole (no prefix), named in knownByVar. This service has no right to read
+// ConfigMaps or Secrets, so it goes by what it is told they hold. No
+// ConfigMap is known to carry SCRAPE_RUN: it names the run, so it is set per
+// Job, in env.
+func reportsProgress(spec corev1.PodSpec, natsConfigMaps []string) bool {
+	known := map[string][]string{envNats: natsConfigMaps}
 	for _, c := range spec.Containers {
-		run, _ := envOf(c, envRun)
-		if !run {
-			continue
-		}
-		if nats, explicit := envOf(c, envNats); nats || (!explicit && len(c.EnvFrom) > 0) {
+		if varSet(c, envRun, known[envRun]) && varSet(c, envNats, known[envNats]) {
 			return true
 		}
 	}
 	return false
 }
 
+// varSet reports whether name is set on the container, from env or from a
+// known ConfigMap (see reportsProgress). env wins over envFrom, as it does
+// in the pod.
+func varSet(c corev1.Container, name string, configMaps []string) bool {
+	if set, listed := envOf(c, name); listed {
+		return set
+	}
+	for _, src := range c.EnvFrom {
+		if src.ConfigMapRef == nil || src.Prefix != "" {
+			continue
+		}
+		for _, cm := range configMaps {
+			if src.ConfigMapRef.Name == cm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // envOf reports whether the container's env sets name to something (a value
-// or a reference), and whether it lists name at all.
+// or a reference), and whether it lists name at all. The last entry of a
+// name wins, as it does in the pod.
 func envOf(c corev1.Container, name string) (set bool, listed bool) {
 	for _, e := range c.Env {
 		if e.Name == name {
-			return e.Value != "" || e.ValueFrom != nil, true
+			set, listed = e.Value != "" || e.ValueFrom != nil, true
 		}
 	}
-	return false, false
+	return set, listed
 }
 
 func owningCronJob(job batchv1.Job) string {

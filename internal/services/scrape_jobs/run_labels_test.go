@@ -70,36 +70,61 @@ func TestTriggeredRunsAreNotRelabelled(t *testing.T) {
 }
 
 func TestReportsProgress(t *testing.T) {
+	known := []string{"anime-scraper-configmap"}
 	runRef := corev1.EnvVar{Name: envRun, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels['batch.kubernetes.io/job-name']"}}}
-	fromConfigMap := []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "anime-scraper-configmap"}}}}
+	cm := func(name, prefix string) corev1.EnvFromSource {
+		return corev1.EnvFromSource{Prefix: prefix, ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: name}}}
+	}
+	secret := corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "anime-scraper-configmap"}}}
+	nats := corev1.EnvVar{Name: envNats, Value: "nats://nats:4222"}
 	cases := []struct {
 		name string
 		c    corev1.Container
 		want bool
 	}{
-		{"both set in env", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, {Name: envNats, Value: "nats://nats:4222"}}}, true},
-		{"run by reference, NATSURL from the ConfigMap", corev1.Container{Env: []corev1.EnvVar{runRef}, EnvFrom: fromConfigMap}, true},
-		{"NATSURL from a secret reference", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, {Name: envNats, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "url"}}}}}, true},
-		{"no SCRAPE_RUN (an old kubectl run)", corev1.Container{EnvFrom: fromConfigMap}, false},
-		{"empty SCRAPE_RUN", corev1.Container{Env: []corev1.EnvVar{{Name: envRun}}, EnvFrom: fromConfigMap}, false},
+		{"both set in env", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, nats}}, true},
+		{"run by reference, NATSURL from a known ConfigMap", corev1.Container{Env: []corev1.EnvVar{runRef}, EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "")}}, true},
+		{"NATSURL from a secret reference in env", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, {Name: envNats, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "url"}}}}}, true},
+		{"unknown ConfigMap", corev1.Container{Env: []corev1.EnvVar{runRef}, EnvFrom: []corev1.EnvFromSource{cm("tvdb-sync-configmap", "")}}, false},
+		{"known ConfigMap under a prefix", corev1.Container{Env: []corev1.EnvVar{runRef}, EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "SCRAPER_")}}, false},
+		{"a Secret, even one of a known name", corev1.Container{Env: []corev1.EnvVar{runRef}, EnvFrom: []corev1.EnvFromSource{secret}}, false},
+		{"no SCRAPE_RUN (an old kubectl run)", corev1.Container{EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "")}}, false},
+		{"SCRAPE_RUN is not taken from a NATSURL ConfigMap", corev1.Container{Env: []corev1.EnvVar{nats}, EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "")}}, false},
+		{"empty SCRAPE_RUN", corev1.Container{Env: []corev1.EnvVar{{Name: envRun}}, EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "")}}, false},
 		{"no NATSURL anywhere", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}}}, false},
-		{"NATSURL blanked over the ConfigMap", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, {Name: envNats}}, EnvFrom: fromConfigMap}, false},
+		{"NATSURL blanked over the ConfigMap", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, {Name: envNats}}, EnvFrom: []corev1.EnvFromSource{cm("anime-scraper-configmap", "")}}, false},
+		{"last NATSURL wins: blanked", corev1.Container{Env: []corev1.EnvVar{{Name: envRun, Value: "r"}, nats, {Name: envNats}}}, false},
+		{"last SCRAPE_RUN wins: set", corev1.Container{Env: []corev1.EnvVar{{Name: envRun}, {Name: envRun, Value: "r"}, nats}}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, reportsProgress(corev1.PodSpec{Containers: []corev1.Container{tc.c}}))
+			assert.Equal(t, tc.want, reportsProgress(corev1.PodSpec{Containers: []corev1.Container{tc.c}}, known))
 		})
 	}
-	assert.True(t, reportsProgress(corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar"}, cases[0].c}}), "any container")
+	assert.True(t, reportsProgress(corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar"}, cases[0].c}}, nil), "any container")
+}
+
+func TestManualRunWithoutACronJob(t *testing.T) {
+	job := kubectlJob("orphan", "x", clock)
+	job.OwnerReferences = nil
+	job.Labels = map[string]string{labelRun: "true"}
+	svc, _ := newService()
+	run := svc.toRun(*job, nil)
+	assert.Equal(t, "Manual run", run.Summary)
+	assert.False(t, run.Scheduled)
+
+	job.Annotations = nil
+	assert.Equal(t, "Scheduled run", svc.toRun(*job, nil).Summary)
 }
 
 func TestRunsSayWhetherTheyReportProgress(t *testing.T) {
 	silent := kubectlJob("old", "tvdb-sync", clock)
-	silent.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}
+	silent.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "anime-scraper-anilist-sync-configmap"}}}}
 	svc, _ := newService()
 	assert.False(t, svc.toRun(*silent, nil).ReportsProgress)
 
 	reporting := kubectlJob("new", "tvdb-sync", clock)
-	reporting.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: envRun, Value: "new"}, {Name: envNats, Value: "nats://nats:4222"}}
-	assert.True(t, svc.toRun(*reporting, nil).ReportsProgress)
+	reporting.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: envRun, Value: "new"}}
+	reporting.Spec.Template.Spec.Containers[0].EnvFrom = silent.Spec.Template.Spec.Containers[0].EnvFrom
+	assert.True(t, svc.toRun(*reporting, nil).ReportsProgress, "NATSURL from a ConfigMap the catalogue names")
 }

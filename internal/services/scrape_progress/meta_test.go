@@ -15,7 +15,7 @@ func TestRunMetaFollowsARelabelledRun(t *testing.T) {
 	stored := repo.ScrapeRun{
 		Name: "anime-scraper-anilist-all-20261213", Kind: "cronjob",
 		Summary: "Scheduled run of anime-scraper-anilist-sync", CronJob: "anime-scraper-anilist-sync",
-		Scheduled: true, ReportsProgress: true, CreatedAt: created,
+		Scheduled: true, CreatedAt: created,
 	}
 	run := scrape_jobs.Run{
 		Name: stored.Name, Kind: "cronjob", CronJob: stored.CronJob,
@@ -24,16 +24,25 @@ func TestRunMetaFollowsARelabelledRun(t *testing.T) {
 	}
 	meta := metaOf(run)
 	assert.False(t, meta.Scheduled)
-	assert.False(t, meta.ReportsProgress)
+	if assert.NotNil(t, meta.ReportsProgress, "metaOf always says") {
+		assert.False(t, *meta.ReportsProgress)
+	}
 	assert.Equal(t, "kubectl", meta.TriggeredBy)
 	assert.True(t, metaChanged(stored, meta))
 	assert.False(t, metaChanged(meta, meta))
 
-	// Scheduled and ReportsProgress alone are enough to rewrite the row.
-	same := stored
-	same.Scheduled = false
-	assert.True(t, metaChanged(stored, repo.ScrapeRun{Name: same.Name, Kind: same.Kind, Summary: same.Summary, CronJob: same.CronJob, ReportsProgress: true, CreatedAt: created}))
-	assert.True(t, metaChanged(stored, repo.ScrapeRun{Name: same.Name, Kind: same.Kind, Summary: same.Summary, CronJob: same.CronJob, Scheduled: true, CreatedAt: created}))
+	// Scheduled alone is enough to rewrite the row.
+	onlyScheduled := stored
+	onlyScheduled.Scheduled = false
+	assert.True(t, metaChanged(stored, onlyScheduled))
+}
+
+func TestProgressChanged(t *testing.T) {
+	assert.True(t, progressChanged(nil, ptr(false)), "unknown to known")
+	assert.True(t, progressChanged(ptr(true), ptr(false)))
+	assert.False(t, progressChanged(ptr(false), ptr(false)))
+	assert.False(t, progressChanged(ptr(false), nil), "nil says nothing")
+	assert.False(t, progressChanged(nil, nil))
 }
 
 func TestArchivedRunKeepsTheLabels(t *testing.T) {
@@ -41,7 +50,7 @@ func TestArchivedRunKeepsTheLabels(t *testing.T) {
 	rec := repo.ScrapeRun{
 		Name: "anime-scraper-anilist-all-20261213", Kind: "cronjob",
 		Summary: "Manual run of anime-scraper-anilist-sync", TriggeredBy: "kubectl",
-		Scheduled: false, ReportsProgress: false, Status: "succeeded",
+		Scheduled: false, ReportsProgress: ptr(false), Status: "succeeded",
 	}
 	run := svc.archivedRun(rec, nil)
 	assert.True(t, run.Archived)
@@ -50,6 +59,8 @@ func TestArchivedRunKeepsTheLabels(t *testing.T) {
 	assert.Equal(t, "kubectl", run.TriggeredBy)
 	assert.Equal(t, "Manual run of anime-scraper-anilist-sync", run.Summary)
 
-	rec.ReportsProgress = true
+	rec.ReportsProgress = ptr(true)
 	assert.True(t, svc.archivedRun(rec, nil).ReportsProgress)
+	rec.ReportsProgress = nil
+	assert.True(t, svc.archivedRun(rec, nil).ReportsProgress, "unknown reads as reporting")
 }

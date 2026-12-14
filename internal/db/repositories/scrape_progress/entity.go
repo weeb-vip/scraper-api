@@ -12,7 +12,9 @@ type ScrapeRun struct {
 	CronJob     string
 	Scheduled   bool
 	// ReportsProgress: the run's scraper was set up to send progress events.
-	ReportsProgress bool
+	// nil is unknown (a run recorded before this was), read as reporting;
+	// saving nil keeps what is stored.
+	ReportsProgress *bool
 	Command         string
 	Pod             string
 	Workers         int
