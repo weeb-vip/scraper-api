@@ -23,13 +23,13 @@ var ErrInvalid = errors.New("invalid progress query")
 type ScrapeProgressServiceImpl interface {
 	// Apply folds a batch of events, in the order given.
 	Apply(ctx context.Context, events []Event) error
-	// Summary is the run page's header numbers and chart. finishedAt is when
-	// the Job finished, if it has; nil while it runs.
-	Summary(ctx context.Context, name string, finishedAt *time.Time) (*Summary, error)
+	// Summary is the run page's header numbers and chart, given what
+	// Kubernetes says of the run's Job.
+	Summary(ctx context.Context, name string, job JobState) (*Summary, error)
 	Items(ctx context.Context, name string, req ItemsRequest) (*ItemsPage, error)
 	Item(ctx context.Context, name, id string) (*ItemDetail, error)
-	// Changes is what changed after sinceSeq, for the live stream.
-	Changes(ctx context.Context, name string, sinceSeq int64, limit int) (*Changes, error)
+	// Changes is what changed after the cursor since, for the live stream.
+	Changes(ctx context.Context, name string, since int64, limit int, job JobState) (*Changes, error)
 	// Decorate adds item counts and outcomes to runs from the cluster, and
 	// keeps a record of each so it outlives its Job.
 	Decorate(ctx context.Context, runs []scrape_jobs.Run) error
@@ -67,13 +67,49 @@ func (s *ScrapeProgressService) Apply(ctx context.Context, events []Event) error
 		evs := byRun[run]
 		sort.SliceStable(evs, func(i, j int) bool { return evs[i].Seq < evs[j].Seq })
 		err := s.Repository.Fold(ctx, run, BatchIDs(evs), func(r *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem) ([]*repo.ScrapeRunItem, error) {
-			return FoldBatch(r, items, evs), nil
+			return FoldBatchCtx(ctx, r, items, evs), nil
 		})
 		if err != nil {
 			return fmt.Errorf("folding %d events for %s: %w", len(evs), run, err)
 		}
 	}
 	return nil
+}
+
+// JobState is what the run's Job says, which the events alone cannot: a
+// run.summary ends a pass, and only the Job knows whether another follows.
+type JobState struct {
+	// FinishedAt is when the Job finished, if it has.
+	FinishedAt *time.Time
+	// Running: the Job is pending or running. Its run is then never
+	// reported finished, whatever its events say.
+	Running bool
+	// CreatedAt is when the Job was made: the run's start when its events
+	// do not say.
+	CreatedAt time.Time
+}
+
+// Ended is whether the run has ended, and when, by its events and its Job
+// together: the one answer the summary, the live stream and the runs list
+// give. A Job that is pending or running has not ended, whatever the events
+// say (a run.summary ends a pass, and another may follow). Otherwise the
+// last pass's run.summary ends it; failing that, a Job that finished ends
+// it at the run's last event (the pod went without a summary: killed, OOM),
+// or at the Job's end when it sent none.
+func Ended(run *repo.ScrapeRun, job JobState) (bool, *time.Time) {
+	if job.Running {
+		return false, nil
+	}
+	if run != nil && run.EndedAt != nil {
+		return true, utc(run.EndedAt)
+	}
+	if job.FinishedAt != nil {
+		if run != nil && run.LastEventAt != nil {
+			return true, utc(run.LastEventAt)
+		}
+		return true, utc(job.FinishedAt)
+	}
+	return false, nil
 }
 
 // KindCounts is one kind's counts.
@@ -105,18 +141,25 @@ type Summary struct {
 	Eta              Eta     `json:"eta"`
 	// Deduped is how many repeat voice actors the scraper did not queue.
 	Deduped int `json:"deduped"`
+	// PassesStarted and PassesEnded count the scraper's passes (processes)
+	// in the run that sent run.started and run.summary.
+	PassesStarted int `json:"passesStarted"`
+	PassesEnded   int `json:"passesEnded"`
 	// Expected is how many items the run expects in all, when its scraper
 	// could say (an AniList sync); absent otherwise. ExpectedMore: it can
 	// still grow, so it is a floor ("at least").
 	Expected     *int `json:"expected,omitempty"`
 	ExpectedMore bool `json:"expectedMore"`
-	// LastSeq lets the live stream send only what changed after this.
+	// LastSeq is the newest event's seq.
 	LastSeq int64 `json:"lastSeq"`
+	// Cursor lets the live stream send only what changed after this (its
+	// since).
+	Cursor int64 `json:"cursor"`
 }
 
 var kindOrder = map[string]int{"season": 0, "listing": 1, "anime": 2, "manga": 3, "cast": 4, "manga_cast": 5, "episodes": 6, "character": 7, "person": 8, "anilist": 9, "mangadex": 10, "mangaupdates": 11}
 
-func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finishedAt *time.Time) (*Summary, error) {
+func (s *ScrapeProgressService) Summary(ctx context.Context, name string, job JobState) (*Summary, error) {
 	run, err := s.Repository.GetRun(ctx, name)
 	if err != nil {
 		return nil, err
@@ -126,8 +169,9 @@ func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finish
 		return out, nil
 	}
 	out.HasEvents = true
-	out.StartedAt, out.LastEventAt, out.EndedAt = utc(run.StartedAt), utc(run.LastEventAt), utc(run.EndedAt)
-	out.Workers, out.Deduped, out.LastSeq = run.Workers, run.Deduped, run.LastSeq
+	out.StartedAt, out.LastEventAt = utc(run.StartedAt), utc(run.LastEventAt)
+	out.Workers, out.Deduped, out.LastSeq, out.Cursor = run.Workers, run.Deduped, run.LastSeq, run.Events
+	out.PassesStarted, out.PassesEnded = run.PassesStarted, run.PassesEnded
 	out.Expected, out.ExpectedMore = run.Expected, run.ExpectedMore
 
 	counts, err := s.Repository.StateCounts(ctx, []string{name})
@@ -150,16 +194,30 @@ func (s *ScrapeProgressService) Summary(ctx context.Context, name string, finish
 	sort.Slice(out.ByKind, func(i, j int) bool { return kindOrder[out.ByKind[i].Kind] < kindOrder[out.ByKind[j].Kind] })
 
 	// The run's "now": the present while it runs, its end once it has ended.
-	end := s.now().UTC()
-	ended := run.EndedAt != nil || finishedAt != nil
-	if run.EndedAt != nil {
-		end = *run.EndedAt
-	} else if finishedAt != nil && run.LastEventAt != nil {
-		// The pod went without a summary (killed, OOM): end at its last word.
-		end = *run.LastEventAt
+	now := s.now().UTC()
+	ended, endedAt := Ended(run, job)
+	end := now
+	if ended {
+		end = *endedAt
+	}
+	if ended && run.EndedAt != nil {
+		out.EndedAt = utc(run.EndedAt)
 	}
 	out.Live = !ended
-	start := run.StartedAt.UTC()
+	// From the run's first event; failing that the Job's creation, its last
+	// event, or now.
+	var start time.Time
+	switch {
+	case run.StartedAt != nil:
+		start = run.StartedAt.UTC()
+	case !job.CreatedAt.IsZero():
+		start = job.CreatedAt.UTC()
+	case run.LastEventAt != nil:
+		start = run.LastEventAt.UTC()
+	default:
+		start = now
+	}
+	out.StartedAt = &start
 	end = end.UTC()
 	if end.Before(start) {
 		end = start
@@ -360,25 +418,31 @@ func (s *ScrapeProgressService) Item(ctx context.Context, name, id string) (*Ite
 
 // Changes is the payload of the live stream's progress event.
 type Changes struct {
+	// Cursor is where the next request carries on from (its since). It is
+	// the run's event count, which only grows: seq cannot serve, as an older
+	// scraper restarts it in each process of a run.
+	Cursor int64 `json:"cursor"`
+	// LastSeq is the newest event's seq.
 	LastSeq int64      `json:"lastSeq"`
 	Counts  Counts     `json:"counts"`
 	Items   []ItemView `json:"items"`
 	// More: there were more changes than sent; refetch rather than patch.
-	More  bool `json:"more"`
+	More bool `json:"more"`
+	// Ended: as the summary says (see Ended).
 	Ended bool `json:"ended"`
 }
 
-func (s *ScrapeProgressService) Changes(ctx context.Context, name string, sinceSeq int64, limit int) (*Changes, error) {
+func (s *ScrapeProgressService) Changes(ctx context.Context, name string, since int64, limit int, job JobState) (*Changes, error) {
 	run, err := s.Repository.GetRun(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	out := &Changes{LastSeq: sinceSeq, Items: []ItemView{}}
-	if run == nil || run.LastSeq <= sinceSeq {
+	out := &Changes{Cursor: since, Items: []ItemView{}}
+	if run == nil || run.Events <= since {
 		return out, nil
 	}
-	out.LastSeq = run.LastSeq
-	out.Ended = run.EndedAt != nil
+	out.Cursor, out.LastSeq = run.Events, run.LastSeq
+	out.Ended, _ = Ended(run, job)
 	counts, err := s.Repository.StateCounts(ctx, []string{name})
 	if err != nil {
 		return nil, err
@@ -386,7 +450,7 @@ func (s *ScrapeProgressService) Changes(ctx context.Context, name string, sinceS
 	for _, c := range counts {
 		out.Counts.Add(c.State, c.N)
 	}
-	rows, err := s.Repository.ItemsSince(ctx, name, sinceSeq, limit+1)
+	rows, err := s.Repository.ItemsSince(ctx, name, since, limit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -514,8 +578,11 @@ func (s *ScrapeProgressService) archivedRun(rec repo.ScrapeRun, c *Counts) scrap
 	if run.Status == "" {
 		run.Status = scrape_jobs.StatusUnknown
 	}
-	if run.FinishedAt == nil && rec.EndedAt != nil {
-		run.FinishedAt = rec.EndedAt
+	if run.FinishedAt == nil {
+		// The Job is gone: its run ended when the events (or the Job) say.
+		if ended, at := Ended(&rec, JobState{FinishedAt: rec.FinishedAt}); ended {
+			run.FinishedAt = at
+		}
 	}
 	if c != nil {
 		run.Progress = briefOf(*c)

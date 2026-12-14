@@ -31,10 +31,22 @@ type ScrapeRun struct {
 	Expected     *int
 	ExpectedMore bool
 	ExpectedSeq  int64
-	Status       string
-	Reason       string
-	FinishedAt   *time.Time
-	UpdatedAt    time.Time
+	// Passes is the run's run.started, run.summary and run.expected events,
+	// as JSON (see scrape_progress.Passes): a run can be several passes of
+	// the scraper, each with its own. NULL for a run recorded before. The
+	// fold derives EndedAt, Deduped and Expected from it, and counts the
+	// passes started and ended.
+	Passes        *string `gorm:"type:jsonb"`
+	PassesStarted int
+	PassesEnded   int
+	// Events is how many events the fold has applied (redeliveries count
+	// again): the run's size, which seq no longer says once it is seeded
+	// from the clock.
+	Events     int64
+	Status     string
+	Reason     string
+	FinishedAt *time.Time
+	UpdatedAt  time.Time
 }
 
 func (ScrapeRun) TableName() string { return "scrape_run" }
@@ -74,6 +86,11 @@ type ScrapeRunItem struct {
 	Warnings    string `gorm:"type:jsonb"`
 	Attempts    string `gorm:"type:jsonb"`
 	LastSeq     int64
+	// Changed is the run's event count (scrape_run.events) when an event
+	// last touched the item: what the live stream pages by. seq cannot, as an
+	// older scraper restarts it in each process of a run. 0 for an item last
+	// touched before this was kept; last_seq stands in for it then.
+	Changed int64
 	// Children is how many items this one queued directly, and
 	// ProblemsBelow how many below it are failed or retrying. The fold keeps
 	// them (see Fold); saving an item never overwrites them.

@@ -21,7 +21,7 @@ import (
 )
 
 // migrations are the scrape progress migrations, oldest first.
-var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale", "20261213000000_scrape_run_reports_progress", "20261214000000_scrape_run_expected"}
+var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale", "20261213000000_scrape_run_reports_progress", "20261214000000_scrape_run_expected", "20261214120000_scrape_run_passes"}
 
 // Runs the repository's SQL against a real Postgres. Set
 // SCRAPE_PROGRESS_TEST_DSN to a scratch database, e.g.
@@ -111,7 +111,7 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 	require.NoError(t, svc.Apply(ctx, events[10:30]))
 
 	svc.now = func() time.Time { return t0.Add(time.Duration(len(events)+5) * time.Second) }
-	sum, err := svc.Summary(ctx, "scrape-seasonal-1", nil)
+	sum, err := svc.Summary(ctx, "scrape-seasonal-1", JobState{})
 	require.NoError(t, err)
 	assert.True(t, sum.HasEvents)
 	assert.True(t, sum.Live)
@@ -216,15 +216,17 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 	_, err = svc.Item(ctx, "scrape-seasonal-1", "nope")
 	assert.ErrorIs(t, err, ErrNotFound)
 
-	// Changes since a seq: only what moved after it.
-	changes, err := svc.Changes(ctx, "scrape-seasonal-1", int64(len(events)-1), 100)
+	// Changes since a cursor: only what moved after it. The redelivery
+	// changed nothing, so the cursor before the last event finds only its item.
+	changes, err := svc.Changes(ctx, "scrape-seasonal-1", int64(len(events)-1), 100, JobState{})
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(events)), changes.LastSeq)
+	assert.Equal(t, int64(len(events)+20), changes.Cursor, "every event folded counts, the 20 redelivered too")
 	require.Len(t, changes.Items, 1)
 	assert.Equal(t, "anime:6", changes.Items[0].ID)
 	assert.Equal(t, "running", changes.Items[0].State)
 	assert.Equal(t, time.UTC, changes.Items[0].StartedAt.Location())
-	changes, err = svc.Changes(ctx, "scrape-seasonal-1", 0, 5)
+	changes, err = svc.Changes(ctx, "scrape-seasonal-1", 0, 5, JobState{})
 	require.NoError(t, err)
 	assert.True(t, changes.More)
 	assert.Len(t, changes.Items, 5)
@@ -291,13 +293,13 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 
 	// Ended run: the summary stops being live and the ETA says how long it took.
 	require.NoError(t, svc.Apply(ctx, []Event{{Ev: EvRunSummary, Run: "scrape-seasonal-1", Seq: int64(len(events) + 1), Ts: at(len(events) + 1)}}))
-	sum, err = svc.Summary(ctx, "scrape-seasonal-1", nil)
+	sum, err = svc.Summary(ctx, "scrape-seasonal-1", JobState{})
 	require.NoError(t, err)
 	assert.False(t, sum.Live)
 	assert.Equal(t, EtaFinished, sum.Eta.State)
 
 	// A run without events.
-	sum, err = svc.Summary(ctx, "nothing", nil)
+	sum, err = svc.Summary(ctx, "nothing", JobState{})
 	require.NoError(t, err)
 	assert.False(t, sum.HasEvents)
 
@@ -537,7 +539,7 @@ func TestPostgresQueuePositions(t *testing.T) {
 			}
 		}
 	}
-	changes, err := svc.Changes(ctx, run, 0, 100)
+	changes, err := svc.Changes(ctx, run, 0, 100, JobState{})
 	require.NoError(t, err)
 	for _, it := range changes.Items {
 		if p, ok := want[it.ID]; ok {
@@ -612,7 +614,7 @@ func TestPostgresExpected(t *testing.T) {
 		ev(2, Event{Ev: EvRunExpected, Expected: 120, More: true}),
 		ev(3, Event{Ev: EvItemQueued, ID: "anilist:1", Kind: "anilist", Label: "One"}),
 	}))
-	sum, err := svc.Summary(ctx, name, nil)
+	sum, err := svc.Summary(ctx, name, JobState{})
 	require.NoError(t, err)
 	assert.Equal(t, ptr(120), sum.Expected)
 	assert.True(t, sum.ExpectedMore)
@@ -621,14 +623,136 @@ func TestPostgresExpected(t *testing.T) {
 	require.NoError(t, svc.Apply(ctx, []Event{ev(5, Event{Ev: EvRunExpected, Expected: 4870, More: false})}))
 	require.NoError(t, svc.Apply(ctx, []Event{ev(4, Event{Ev: EvRunExpected, Expected: 900, More: true})}))
 	require.NoError(t, svc.Repository.SaveRunMeta(ctx, []repo.ScrapeRun{{Name: name, Kind: "anilist", Summary: "AniList: every anime", CreatedAt: t0}}))
-	sum, err = svc.Summary(ctx, name, nil)
+	sum, err = svc.Summary(ctx, name, JobState{})
 	require.NoError(t, err)
 	assert.Equal(t, ptr(4870), sum.Expected)
 	assert.False(t, sum.ExpectedMore)
 
 	// A run that sent none has none.
 	require.NoError(t, svc.Apply(ctx, []Event{{Ev: EvRunStarted, Run: "seasonal-1", Seq: 1, Ts: at(0)}}))
-	sum, err = svc.Summary(ctx, "seasonal-1", nil)
+	sum, err = svc.Summary(ctx, "seasonal-1", JobState{})
 	require.NoError(t, err)
 	assert.Nil(t, sum.Expected)
+}
+
+// Two passes under one run, folded by two "replicas" in no particular
+// order: the passes survive the round trip through the row, and the run
+// ends only with the last.
+func TestPostgresTwoPasses(t *testing.T) {
+	svc, _ := testService(t)
+	ctx := context.Background()
+	anime, manga := twoPasses()
+	for _, evs := range [][]Event{anime[:4], manga[:2], anime[4:], manga[2:4]} {
+		require.NoError(t, svc.Apply(ctx, evs))
+	}
+	rec, err := svc.Repository.GetRun(ctx, "r")
+	require.NoError(t, err)
+	assert.Nil(t, rec.EndedAt)
+	assert.Equal(t, t0, rec.StartedAt.UTC())
+	assert.Equal(t, 2, rec.PassesStarted)
+	assert.EqualValues(t, 12, rec.Events)
+
+	sum, err := svc.Summary(ctx, "r", JobState{Running: true})
+	require.NoError(t, err)
+	assert.True(t, sum.Live)
+	assert.NotEqual(t, EtaFinished, sum.Eta.State)
+
+	// The Job's side of the row leaves the passes alone.
+	require.NoError(t, svc.Repository.SaveRunMeta(ctx, []repo.ScrapeRun{{Name: "r", Kind: "anilist", Summary: "AniList", CreatedAt: t0}}))
+	require.NoError(t, svc.Apply(ctx, manga[4:]))
+	rec, err = svc.Repository.GetRun(ctx, "r")
+	require.NoError(t, err)
+	require.NotNil(t, rec.EndedAt)
+	assert.Equal(t, t0.Add(8*time.Second), rec.EndedAt.UTC())
+	assert.Equal(t, 5, rec.Deduped)
+	assert.Equal(t, 2, rec.PassesEnded)
+}
+
+// The migration repairs a run of two passes the old fold got wrong -- the
+// anime pass's summary ended it while the manga pass (its seq restarted at
+// 1) went on -- and leaves runs of one pass alone.
+func TestPostgresPassesMigrationRepairs(t *testing.T) {
+	svc, gdb := testService(t)
+	ctx := context.Background()
+	down, err := os.ReadFile("../../../db/migrations/20261214120000_scrape_run_passes.down.sql")
+	require.NoError(t, err)
+	require.NoError(t, gdb.Exec(string(down)).Error)
+
+	first := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	animeEnd := first.Add(78 * time.Minute)
+	mangaFirst := animeEnd.Add(3 * time.Second)
+	old := time.Now().UTC().Add(-5 * 24 * time.Hour).Truncate(time.Millisecond)
+	// live: as the old fold left it. single: one pass, a late event a
+	// second after its summary. stale: two passes, but a week old.
+	require.NoError(t, gdb.Exec(`INSERT INTO scrape_run (name, created_at, updated_at, started_at, last_event_at, ended_at, last_seq, deduped)
+		VALUES ('live', ?, now(), ?, ?, ?, 68285, 2), ('single', ?, now(), ?, ?, ?, 40, 0), ('stale', ?, now(), ?, ?, ?, 900, 0)`,
+		first, animeEnd.Add(-400*time.Millisecond), first.Add(107*time.Minute), animeEnd,
+		first, first.Add(time.Second), first.Add(2*time.Minute), first.Add(time.Minute),
+		old, old.Add(time.Hour), old.Add(2*time.Hour), old.Add(time.Hour)).Error)
+	require.NoError(t, gdb.Exec(`INSERT INTO scrape_run_item (run_name, id, kind, path, state, queued_at, queue_seq, last_seq, data, warnings, attempts)
+		VALUES ('live', 'anilist:1', 'anilist', 'anilist:1', 'ok', ?, 2, 4, '{}', '[]', '[]'),
+		       ('live', 'anilist:30001', 'anilist', 'anilist:30001', 'running', ?, 2, 3, '{}', '[]', '[]'),
+		       ('single', 'anime:1', 'anime', 'anime:1', 'ok', ?, 38, 40, '{}', '[]', '[]'),
+		       ('stale', 'anilist:2', 'anilist', 'anilist:2', 'ok', ?, 2, 3, '{}', '[]', '[]')`,
+		first.Add(500*time.Millisecond), mangaFirst, first.Add(30*time.Second), old.Add(90*time.Minute)).Error)
+
+	up, err := os.ReadFile("../../../db/migrations/20261214120000_scrape_run_passes.up.sql")
+	require.NoError(t, err)
+	require.NoError(t, gdb.Exec(string(up)).Error)
+
+	live, err := svc.Repository.GetRun(ctx, "live")
+	require.NoError(t, err)
+	assert.Equal(t, first.Add(500*time.Millisecond), live.StartedAt.UTC(), "back to the first pass's first item")
+	assert.Nil(t, live.EndedAt, "the second pass went on after the first's summary")
+	assert.EqualValues(t, 68285, live.Events)
+	assert.Equal(t, 2, live.PassesStarted)
+	assert.Equal(t, 1, live.PassesEnded)
+	require.NotNil(t, live.Passes)
+
+	single, err := svc.Repository.GetRun(ctx, "single")
+	require.NoError(t, err)
+	require.NotNil(t, single.EndedAt, "a run of one pass keeps its end, a late event or not")
+	assert.Equal(t, first.Add(time.Minute), single.EndedAt.UTC())
+	assert.Equal(t, first.Add(time.Second), single.StartedAt.UTC())
+	assert.Nil(t, single.Passes)
+
+	stale, err := svc.Repository.GetRun(ctx, "stale")
+	require.NoError(t, err)
+	assert.NotNil(t, stale.EndedAt, "older than two days: left alone")
+	assert.Nil(t, stale.Passes)
+
+	// The live run folds on from its passes: the manga pass's items stream
+	// although their seqs are below the anime pass's, and its summary ends
+	// the run with both passes' deduped.
+	cursor := live.Events
+	ms := first.Add(107 * time.Minute).UnixMilli()
+	require.NoError(t, svc.Apply(ctx, []Event{
+		{Ev: EvItemFinished, Run: "live", Seq: 9000, Ts: ms + 1_000, ID: "anilist:30001", Attempt: 1, Outcome: "ok"},
+	}))
+	changes, err := svc.Changes(ctx, "live", cursor, 10, JobState{Running: true})
+	require.NoError(t, err)
+	require.Len(t, changes.Items, 1)
+	assert.Equal(t, "anilist:30001", changes.Items[0].ID)
+	assert.False(t, changes.Ended)
+	live, err = svc.Repository.GetRun(ctx, "live")
+	require.NoError(t, err)
+	assert.Nil(t, live.EndedAt)
+
+	require.NoError(t, svc.Apply(ctx, []Event{{Ev: EvRunSummary, Run: "live", Seq: 9001, Ts: ms + 2_000, Deduped: 3}}))
+	live, err = svc.Repository.GetRun(ctx, "live")
+	require.NoError(t, err)
+	require.NotNil(t, live.EndedAt)
+	assert.Equal(t, time.UnixMilli(ms+2_000).UTC(), live.EndedAt.UTC())
+	assert.Equal(t, 5, live.Deduped, "the first pass's deduped is kept")
+	assert.Equal(t, 2, live.PassesEnded)
+	assert.Equal(t, first.Add(500*time.Millisecond), live.StartedAt.UTC())
+	assert.EqualValues(t, 68285, live.LastSeq)
+
+	// Its anime run.started, redelivered, takes the guessed start's place.
+	require.NoError(t, svc.Apply(ctx, []Event{{Ev: EvRunStarted, Run: "live", Seq: 1, Ts: first.UnixMilli()}}))
+	live, err = svc.Repository.GetRun(ctx, "live")
+	require.NoError(t, err)
+	assert.Equal(t, 2, live.PassesStarted)
+	assert.NotNil(t, live.EndedAt)
+	assert.Equal(t, first, live.StartedAt.UTC())
 }

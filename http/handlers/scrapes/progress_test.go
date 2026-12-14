@@ -21,7 +21,8 @@ import (
 type stubProgress struct {
 	mu          sync.Mutex
 	itemsReq    scrape_progress.ItemsRequest
-	summaryEnd  *time.Time
+	summaryJob  scrape_progress.JobState
+	changesJob  []scrape_progress.JobState
 	plan        scrape_progress.RetryPlan
 	changes     []scrape_progress.Changes
 	cancelled   string
@@ -31,9 +32,9 @@ type stubProgress struct {
 }
 
 func (s *stubProgress) Apply(context.Context, []scrape_progress.Event) error { return nil }
-func (s *stubProgress) Summary(_ context.Context, name string, end *time.Time) (*scrape_progress.Summary, error) {
-	s.summaryEnd = end
-	return &scrape_progress.Summary{Run: name, HasEvents: true, Live: end == nil, Counts: scrape_progress.Counts{Known: 3}}, nil
+func (s *stubProgress) Summary(_ context.Context, name string, job scrape_progress.JobState) (*scrape_progress.Summary, error) {
+	s.summaryJob = job
+	return &scrape_progress.Summary{Run: name, HasEvents: true, Live: job.FinishedAt == nil, Counts: scrape_progress.Counts{Known: 3}}, nil
 }
 func (s *stubProgress) Items(_ context.Context, _ string, req scrape_progress.ItemsRequest) (*scrape_progress.ItemsPage, error) {
 	s.itemsReq = req
@@ -48,11 +49,12 @@ func (s *stubProgress) Item(_ context.Context, _, id string) (*scrape_progress.I
 	}
 	return &scrape_progress.ItemDetail{Item: scrape_progress.ItemView{ID: id}}, nil
 }
-func (s *stubProgress) Changes(_ context.Context, _ string, since int64, _ int) (*scrape_progress.Changes, error) {
+func (s *stubProgress) Changes(_ context.Context, _ string, since int64, _ int, job scrape_progress.JobState) (*scrape_progress.Changes, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.changesJob = append(s.changesJob, job)
 	if len(s.changes) == 0 {
-		return &scrape_progress.Changes{LastSeq: since}, nil
+		return &scrape_progress.Changes{Cursor: since}, nil
 	}
 	c := s.changes[0]
 	s.changes = s.changes[1:]
@@ -128,8 +130,19 @@ func TestSummaryPassesTheRunsEnd(t *testing.T) {
 	progress := &stubProgress{}
 	rec := do(t, Router(&stubService{}, progress), "GET", "/r/summary", "")
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Nil(t, progress.summaryEnd, "a running run has no end")
+	assert.Nil(t, progress.summaryJob.FinishedAt, "a running run has no end")
+	assert.True(t, progress.summaryJob.Running, "and says so, so a pass's run.summary does not end it")
 	assert.Contains(t, rec.Body.String(), `"live":true`)
+}
+
+func TestSummaryOfAnArchivedRunEnds(t *testing.T) {
+	created := time.Date(2026, 12, 14, 3, 18, 18, 0, time.UTC)
+	progress := &stubProgress{archivedRun: &scrape_jobs.Run{Name: "gone", Archived: true, Status: scrape_jobs.StatusUnknown, CreatedAt: created}}
+	rec := do(t, Router(&stubService{getErr: scrape_jobs.ErrNotFound}, progress), "GET", "/gone/summary", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, progress.summaryJob.Running)
+	assert.Equal(t, &created, progress.summaryJob.FinishedAt, "a Job gone without an end is not coming back")
+	assert.Equal(t, created, progress.summaryJob.CreatedAt)
 }
 
 func TestItemsParsesTheQuery(t *testing.T) {
@@ -193,7 +206,7 @@ func TestLogsCarryProgressEvents(t *testing.T) {
 	block := make(chan struct{})
 	svc := &blockingService{stubService: stubService{}, block: block}
 	progress := &stubProgress{changes: []scrape_progress.Changes{
-		{LastSeq: 12, Counts: scrape_progress.Counts{Known: 3}, Items: []scrape_progress.ItemView{{ID: "anime:1", State: "running", LastSeq: 12}}},
+		{Cursor: 12, LastSeq: 3, Counts: scrape_progress.Counts{Known: 3}, Items: []scrape_progress.ItemView{{ID: "anime:1", State: "running", LastSeq: 3, Changed: 12}}},
 	}}
 	h := &handler{svc: svc, progress: progress, heartbeat: time.Hour, progressEvery: 5 * time.Millisecond}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.logs(w, r) }))
@@ -213,6 +226,10 @@ func TestLogsCarryProgressEvents(t *testing.T) {
 		require.NoError(t, err)
 	}
 	close(block)
-	assert.True(t, strings.HasPrefix(string(buf), "event: progress\ndata: {\"lastSeq\":12,"), string(buf))
+	assert.True(t, strings.HasPrefix(string(buf), "event: progress\ndata: {\"cursor\":12,"), string(buf))
 	assert.Contains(t, string(buf), `"id":"anime:1"`)
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	require.NotEmpty(t, progress.changesJob)
+	assert.True(t, progress.changesJob[0].Running, "the stream asks with the Job's state, as the summary does")
 }

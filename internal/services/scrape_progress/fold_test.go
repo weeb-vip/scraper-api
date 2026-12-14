@@ -2,6 +2,8 @@ package scrape_progress
 
 import (
 	"encoding/json"
+	"math/rand"
+	"sort"
 	"testing"
 	"time"
 
@@ -197,4 +199,168 @@ func TestFoldWithoutItemQueued(t *testing.T) {
 	assert.Equal(t, "nokind", n.Kind)
 	assert.Equal(t, repo.StateRetrying, n.State)
 	assert.Equal(t, "{}", n.Data)
+}
+
+// The AniList CronJob's two passes in one run, as an older scraper sends
+// them: each process starts its seq at 1 again.
+func twoPasses() (anime, manga []Event) {
+	anime = []Event{
+		{Ev: EvRunStarted, Run: "r", Seq: 1, Ts: at(0), Workers: 1, Command: "sync anilist --kind anime --all"},
+		{Ev: EvItemQueued, Run: "r", Seq: 2, Ts: at(1), ID: "anilist:1", Kind: "anilist"},
+		{Ev: EvItemStarted, Run: "r", Seq: 3, Ts: at(1), ID: "anilist:1", Attempt: 1},
+		{Ev: EvItemFinished, Run: "r", Seq: 4, Ts: at(2), ID: "anilist:1", Attempt: 1, Outcome: "ok"},
+		{Ev: EvItemQueued, Run: "r", Seq: 5, Ts: at(3), ID: "anilist:2", Kind: "anilist"},
+		{Ev: EvItemStarted, Run: "r", Seq: 6, Ts: at(3), ID: "anilist:2", Attempt: 1},
+		{Ev: EvItemFinished, Run: "r", Seq: 7, Ts: at(4), ID: "anilist:2", Attempt: 1, Outcome: "ok"},
+		{Ev: EvRunSummary, Run: "r", Seq: 8, Ts: at(4), Deduped: 2},
+	}
+	manga = []Event{
+		{Ev: EvRunStarted, Run: "r", Seq: 1, Ts: at(5), Workers: 1, Command: "sync anilist --kind manga --all"},
+		{Ev: EvItemQueued, Run: "r", Seq: 2, Ts: at(6), ID: "anilist:30001", Kind: "anilist"},
+		{Ev: EvItemStarted, Run: "r", Seq: 3, Ts: at(6), ID: "anilist:30001", Attempt: 1},
+		{Ev: EvItemFinished, Run: "r", Seq: 4, Ts: at(7), ID: "anilist:30001", Attempt: 1, Outcome: "ok"},
+		{Ev: EvRunSummary, Run: "r", Seq: 5, Ts: at(8), Deduped: 3},
+	}
+	return anime, manga
+}
+
+// foldEach folds the events one batch each, in the order given: as several
+// replicas, each with its own batch, might.
+func foldEach(run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events []Event) {
+	for _, ev := range events {
+		FoldBatch(run, items, []Event{ev})
+	}
+}
+
+func TestFoldTwoPassesInOrder(t *testing.T) {
+	anime, manga := twoPasses()
+	run := &repo.ScrapeRun{Name: "r"}
+	items := map[string]*repo.ScrapeRunItem{}
+
+	foldEach(run, items, anime)
+	assert.Equal(t, t0.Add(4*time.Second), *run.EndedAt, "the first pass has ended, and nothing says more follows yet")
+
+	foldEach(run, items, manga[:2])
+	assert.Equal(t, t0, *run.StartedAt, "the second pass's run.started does not move the start")
+	assert.Nil(t, run.EndedAt, "a later run.started reopens the run")
+	assert.Equal(t, 2, run.PassesStarted)
+	assert.Equal(t, 1, run.PassesEnded)
+
+	foldEach(run, items, manga[2:])
+	assert.Equal(t, t0, *run.StartedAt)
+	assert.Equal(t, t0.Add(8*time.Second), *run.EndedAt, "the last pass's summary ends the run")
+	assert.Equal(t, 5, run.Deduped, "deduped sums the passes")
+	assert.Equal(t, 2, run.PassesEnded)
+	assert.EqualValues(t, 8, run.LastSeq)
+	assert.EqualValues(t, 13, run.Events)
+	assert.Equal(t, "sync anilist --kind anime --all", run.Command)
+
+	// Redelivered, the run's events change nothing.
+	foldEach(run, items, []Event{anime[0], anime[7], manga[0], manga[4]})
+	assert.Equal(t, 2, run.PassesStarted)
+	assert.Equal(t, 2, run.PassesEnded)
+	assert.Equal(t, 5, run.Deduped)
+	assert.Equal(t, t0.Add(8*time.Second), *run.EndedAt)
+}
+
+func TestFoldTwoPassesOutOfOrder(t *testing.T) {
+	anime, manga := twoPasses()
+	all := append(append([]Event{}, anime...), manga...)
+	// Every order the same: one batch sorted by seq (as Apply sorts it,
+	// interleaving the passes), reversed, and shuffled one by one.
+	orders := [][]Event{}
+	sorted := append([]Event{}, all...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Seq < sorted[j].Seq })
+	orders = append(orders, sorted)
+	rev := make([]Event, len(all))
+	for i, ev := range all {
+		rev[len(all)-1-i] = ev
+	}
+	orders = append(orders, rev)
+	for seed := int64(0); seed < 20; seed++ {
+		shuffled := append([]Event{}, all...)
+		rand.New(rand.NewSource(seed)).Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+		orders = append(orders, shuffled)
+	}
+	for i, events := range orders {
+		run := &repo.ScrapeRun{Name: "r"}
+		items := map[string]*repo.ScrapeRunItem{}
+		if i == 0 {
+			FoldBatch(run, items, events)
+		} else {
+			foldEach(run, items, events)
+		}
+		assert.Equal(t, t0, *run.StartedAt, "order %d", i)
+		require.NotNil(t, run.EndedAt, "order %d", i)
+		assert.Equal(t, t0.Add(8*time.Second), *run.EndedAt, "order %d", i)
+		assert.Equal(t, 5, run.Deduped, "order %d", i)
+		assert.Len(t, items, 3)
+	}
+
+	// The first pass's summary folded after the second pass began does not
+	// end the run.
+	run := &repo.ScrapeRun{Name: "r"}
+	items := map[string]*repo.ScrapeRunItem{}
+	foldEach(run, items, anime[:7])
+	foldEach(run, items, manga[:3])
+	foldEach(run, items, anime[7:])
+	assert.Nil(t, run.EndedAt)
+	assert.Equal(t, t0, *run.StartedAt)
+
+	// Nor does a second pass whose run.started was lost, once its items say
+	// the run went on past the summary.
+	run = &repo.ScrapeRun{Name: "r"}
+	items = map[string]*repo.ScrapeRunItem{}
+	foldEach(run, items, anime)
+	foldEach(run, items, manga[1:3])
+	assert.Nil(t, run.EndedAt)
+	foldEach(run, items, manga[3:])
+	assert.Equal(t, t0.Add(8*time.Second), *run.EndedAt, "its summary still ends it")
+}
+
+func TestFoldAPassWithoutSummary(t *testing.T) {
+	anime, manga := twoPasses()
+	// The anime pass died before its summary; the manga pass ran on.
+	run, _ := fold(append(append([]Event{}, anime[:7]...), manga...))
+	assert.Nil(t, run.EndedAt, "a pass never ended: only the Job can end the run")
+	assert.Equal(t, 2, run.PassesStarted)
+	assert.Equal(t, 1, run.PassesEnded)
+	assert.Equal(t, t0, *run.StartedAt)
+
+	// And the last pass without one: running.
+	run, _ = fold(append(append([]Event{}, anime...), manga[:4]...))
+	assert.Nil(t, run.EndedAt)
+}
+
+// Each pass says how many it expects; the run expects their sum.
+func TestFoldExpectedSumsThePasses(t *testing.T) {
+	anime, manga := twoPasses()
+	run, _ := fold(append(append([]Event{}, anime...), manga[:2]...))
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 9, Ts: at(1), Expected: 2})
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 3, Ts: at(6), Expected: 40, More: true})
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 4, Ts: at(6), Expected: 50, More: true})
+	assert.Equal(t, ptr(52), run.Expected)
+	assert.True(t, run.ExpectedMore)
+	var p Passes
+	require.NoError(t, json.Unmarshal([]byte(*run.Passes), &p))
+	assert.Len(t, p.Expected, 2, "only each pass's newest is kept")
+}
+
+// A run recorded before passes were kept picks up from its row.
+func TestFoldLegacyRun(t *testing.T) {
+	_, manga := twoPasses()
+	started := t0.Add(-time.Hour)
+	run := &repo.ScrapeRun{Name: "r", StartedAt: &started, LastEventAt: ptr(t0.Add(5 * time.Second)), LastSeq: 68285, Events: 68285}
+	items := map[string]*repo.ScrapeRunItem{}
+	foldEach(run, items, manga[1:4])
+	assert.Nil(t, run.EndedAt)
+	assert.Equal(t, started, *run.StartedAt)
+	foldEach(run, items, manga[4:])
+	assert.Equal(t, t0.Add(8*time.Second), *run.EndedAt)
+	assert.EqualValues(t, 68285, run.LastSeq)
+
+	ended := &repo.ScrapeRun{Name: "s", StartedAt: &started, EndedAt: ptr(t0), LastEventAt: ptr(t0), Deduped: 4, LastSeq: 9}
+	FoldRun(ended, Event{Ev: EvItemFinished, Run: "s", Seq: 8, Ts: at(0), ID: "x"})
+	assert.Equal(t, t0, *ended.EndedAt, "a late item of the same pass keeps it ended")
+	assert.Equal(t, 4, ended.Deduped)
 }

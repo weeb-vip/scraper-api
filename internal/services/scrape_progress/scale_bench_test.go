@@ -78,7 +78,7 @@ func TestScaleTimings(t *testing.T) {
 			return err
 		})
 		timeIt(run+" summary", func() error {
-			_, err := svc.Summary(ctx, run, nil)
+			_, err := svc.Summary(ctx, run, JobState{})
 			return err
 		})
 		timeIt(run+" changes (sse)", func() error {
@@ -86,7 +86,7 @@ func TestScaleTimings(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, err = svc.Changes(ctx, run, r.LastSeq-100, 300)
+			_, err = svc.Changes(ctx, run, r.Events-100, 300, JobState{})
 			return err
 		})
 	}
