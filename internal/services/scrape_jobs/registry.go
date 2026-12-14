@@ -50,11 +50,16 @@ var malDataOption = Option{ID: "data", Label: "Data to fetch", Help: "The main p
 	}}
 
 var malSource = Source{
-	ID:           "mal",
-	Label:        "MyAnimeList",
-	Description:  "Scrapes MAL's pages with a headless browser. One MAL scrape runs at a time.",
-	Exclusive:    true,
-	TitleFormats: "MAL URLs or ids",
+	ID:              "mal",
+	Label:           "MyAnimeList",
+	Description:     "Scrapes MAL's pages with a headless browser. One MAL scrape runs at a time.",
+	Exclusive:       true,
+	TitleFormats:    "MAL URLs or ids",
+	RunCaption:      "Every anime adds a cast list and an episode list, every manga a character list; every cast list adds characters and voice actors.",
+	ChartCaption:    "The dashed line climbs as pages queue more pages; the run is done when green meets it and it stops climbing.",
+	WorkListCaption: "Each row is one page the scraper loads, under the page that queued it. The bar is everything queued below it, so it grows as the run finds more.",
+	RunKinds:        []Kind{KindSeasonal, KindYear, KindAnime, KindManga, KindCollect, KindItems},
+	ItemKinds:       []string{"season", "listing", "anime", "manga", "cast", "manga_cast", "episodes", "character", "person", "page"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			supported(TitlesSeason, "Scrapes the season's MAL page and every anime on it."),
@@ -176,10 +181,15 @@ func windowDays(window string) int {
 // --- AniList ---------------------------------------------------------------
 
 var aniListSource = Source{
-	ID:           "anilist",
-	Label:        "AniList",
-	Description:  "Syncs titles from AniList's API, matched to ours by external id and merged field by field.",
-	TitleFormats: "AniList URLs or ids",
+	ID:              "anilist",
+	Label:           "AniList",
+	Description:     "Syncs titles from AniList's API, matched to ours by external id and merged field by field.",
+	TitleFormats:    "AniList URLs or ids",
+	RunCaption:      "One item per AniList title, synced as the walk reaches it; nothing queues more.",
+	ChartCaption:    "The dashed line is the titles the walk has reached; it climbs as AniList's pages are read. The run is done when green meets it and it stops climbing.",
+	WorkListCaption: "Each row is one AniList title, in the order the walk reached it. Nothing is queued below a title.",
+	RunKinds:        []Kind{KindAniList},
+	ItemKinds:       []string{"anilist"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			supported(TitlesSeason, "One season's anime on AniList: minutes."),
@@ -248,6 +258,8 @@ var tvdbSource = Source{
 	ID:          "tvdb",
 	Label:       "TheTVDB",
 	Description: "Derives seasons for anime with a TheTVDB id and republishes every link, so episodes and artwork refresh.",
+	RunKinds:    []Kind{KindTVDB},
+	ItemKinds:   []string{},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Supported: true, Scopes: []ScopeSupport{
 			unsupported(TitlesSeason, tvdbEpisodesOnly),
@@ -291,10 +303,15 @@ var (
 )
 
 var mangaDexSource = Source{
-	ID:           "mangadex",
-	Label:        "MangaDex",
-	Description:  "Matches MangaDex manga to our works by their MAL link and records their MangaUpdates link and tags. Never creates a title.",
-	TitleFormats: "MangaDex title URLs or manga ids (UUIDs)",
+	ID:              "mangadex",
+	Label:           "MangaDex",
+	Description:     "Matches MangaDex manga to our works by their MAL link and records their MangaUpdates link and tags. Never creates a title.",
+	TitleFormats:    "MangaDex title URLs or manga ids (UUIDs)",
+	RunCaption:      "One item per MangaDex manga that is one of our works; manga we don't have are read and skipped, not listed.",
+	ChartCaption:    "The dashed line is our works found so far among the manga MangaDex changed; it climbs as its pages are read. The run is done when green meets it and it stops climbing.",
+	WorkListCaption: "Each row is one MangaDex manga matched to one of our works. Nothing is queued below it.",
+	RunKinds:        []Kind{KindMangaDex},
+	ItemKinds:       []string{"mangadex"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Reason: "MangaDex has no anime"},
 		{Media: MediaManga, Supported: true, Scopes: []ScopeSupport{
@@ -338,10 +355,15 @@ var mangaDexSource = Source{
 }
 
 var mangaUpdatesSource = Source{
-	ID:           "mangaupdates",
-	Label:        "MangaUpdates",
-	Description:  "Refreshes the MangaUpdates series MangaDex tied to our works: publication status, volumes, chapters. Never creates a title.",
-	TitleFormats: "MangaUpdates series URLs, ids or slugs",
+	ID:              "mangaupdates",
+	Label:           "MangaUpdates",
+	Description:     "Refreshes the MangaUpdates series MangaDex tied to our works: publication status, volumes, chapters. Never creates a title.",
+	TitleFormats:    "MangaUpdates series URLs, ids or slugs",
+	RunCaption:      "One item per MangaUpdates series tied to one of our works, least recently refreshed first.",
+	ChartCaption:    "The dashed line is the series reached so far; the run is done when green meets it and it stops climbing.",
+	WorkListCaption: "Each row is one MangaUpdates series tied to one of our works. Nothing is queued below it.",
+	RunKinds:        []Kind{KindMangaUpdates},
+	ItemKinds:       []string{"mangaupdates"},
 	Media: []MediaSupport{
 		{Media: MediaAnime, Reason: "MangaUpdates has no anime"},
 		{Media: MediaManga, Supported: true, Scopes: []ScopeSupport{

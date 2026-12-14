@@ -44,6 +44,12 @@ func FoldRun(run *repo.ScrapeRun, ev Event) {
 	case EvRunSummary:
 		run.EndedAt = ptr(t)
 		run.Deduped = ev.Deduped
+	case EvRunExpected:
+		if ev.Seq > run.ExpectedSeq {
+			run.Expected = ptr(max(ev.Expected, 0))
+			run.ExpectedMore = ev.More
+			run.ExpectedSeq = ev.Seq
+		}
 	}
 }
 

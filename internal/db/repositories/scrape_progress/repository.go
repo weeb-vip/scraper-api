@@ -412,7 +412,7 @@ func (r *ScrapeProgressRepository) SaveRunMeta(ctx context.Context, runs []Scrap
 			{Column: clause.Column{Name: "finished_at"}, Value: gorm.Expr("COALESCE(EXCLUDED.finished_at, scrape_run.finished_at)")},
 			{Column: clause.Column{Name: "updated_at"}, Value: gorm.Expr("EXCLUDED.updated_at")},
 		},
-	}).Omit("started_at", "last_event_at", "ended_at", "last_seq", "deduped", "workers").Create(&runs).Error
+	}).Omit("started_at", "last_event_at", "ended_at", "last_seq", "deduped", "workers", "expected", "expected_more", "expected_seq").Create(&runs).Error
 	observe(start, "scrape_run", metrics_lib.DatabaseMetricMethodInsert, err)
 	return err
 }

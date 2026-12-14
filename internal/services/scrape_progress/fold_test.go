@@ -126,6 +126,24 @@ func TestFoldRunSummaryEndsTheRun(t *testing.T) {
 	assert.Equal(t, 7, run.Deduped)
 }
 
+// run.expected sets the run's expected count; an older one folded late (seq
+// below the one that set it) does not replace it, and it never goes
+// negative.
+func TestFoldRunExpected(t *testing.T) {
+	run, _ := fold(seasonal())
+	assert.Nil(t, run.Expected, "none until the scraper sends one")
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 20, Ts: at(50), Expected: 300, More: true})
+	assert.Equal(t, ptr(300), run.Expected)
+	assert.True(t, run.ExpectedMore)
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 15, Ts: at(45), Expected: 100})
+	assert.Equal(t, ptr(300), run.Expected, "an older estimate is stale")
+	assert.True(t, run.ExpectedMore)
+	FoldRun(run, Event{Ev: EvRunExpected, Run: "r", Seq: 21, Ts: at(51), Expected: -1})
+	assert.Equal(t, ptr(0), run.Expected)
+	assert.False(t, run.ExpectedMore)
+	assert.EqualValues(t, 21, run.LastSeq)
+}
+
 func TestBatchIDsIncludesParents(t *testing.T) {
 	assert.Equal(t, []string{"season:winter_2027", "anime:61003", "cast:61003", "person:118"}, BatchIDs(seasonal()))
 }
@@ -140,6 +158,11 @@ func TestDecodeEvent(t *testing.T) {
 		_, err := DecodeEvent([]byte(bad))
 		assert.Error(t, err, bad)
 	}
+	ev, err = DecodeEvent([]byte(`{"v":1,"ev":"run.expected","run":"r","seq":4,"ts":1,"expected":4870,"more":true}`))
+	require.NoError(t, err)
+	assert.Equal(t, 4870, ev.Expected)
+	assert.True(t, ev.More)
+
 	events, errs := DecodeBatch([][]byte{[]byte(`{"ev":"run.started","run":"r","seq":1}`), []byte(`x`)})
 	assert.Len(t, events, 1)
 	assert.Len(t, errs, 1)

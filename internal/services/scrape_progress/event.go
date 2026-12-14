@@ -52,6 +52,11 @@ type Event struct {
 
 	// run.summary
 	Deduped int `json:"deduped"`
+
+	// run.expected: how many items the run expects in all, and whether
+	// that can still grow (Expected is then a floor).
+	Expected int  `json:"expected"`
+	More     bool `json:"more"`
 }
 
 const (
@@ -61,6 +66,10 @@ const (
 	EvItemFinished = "item.finished"
 	EvItemFailed   = "item.failed"
 	EvRunSummary   = "run.summary"
+	// EvRunExpected is sent by a scraper whose source can say how many items
+	// the run will have (anime-scraper-go's AniList sync); the newest stands.
+	// An older scraper-api drops it as unknown and folds the rest.
+	EvRunExpected = "run.expected"
 )
 
 // SupportedVersion is the newest event version this folds. Newer events are
@@ -86,7 +95,7 @@ func DecodeEvent(b []byte) (Event, error) {
 		if e.ID == "" {
 			return e, fmt.Errorf("%s event without an item id", e.Ev)
 		}
-	case EvRunStarted, EvRunSummary:
+	case EvRunStarted, EvRunSummary, EvRunExpected:
 	default:
 		return e, fmt.Errorf("unknown scrape event %q", e.Ev)
 	}
