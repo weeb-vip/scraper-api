@@ -41,8 +41,9 @@ type ScrapeProgressRepositoryImpl interface {
 	ChildKinds(ctx context.Context, run, id string) (map[string]int, error)
 	Subtrees(ctx context.Context, run string, ids []string, filter ItemFilter) (map[string]Subtree, error)
 	GetItems(ctx context.Context, run string, ids []string) ([]ScrapeRunItem, error)
-	// ItemsSince returns items changed by events after seq, oldest change first.
-	ItemsSince(ctx context.Context, run string, seq int64, limit int) ([]ItemRow, error)
+	// ItemsSince returns items changed after cursor (see ScrapeRunItem.Changed),
+	// oldest change first.
+	ItemsSince(ctx context.Context, run string, cursor int64, limit int) ([]ItemRow, error)
 	// FailedItems returns the run's failed items, all of them or those named.
 	FailedItems(ctx context.Context, run string, ids []string) ([]ScrapeRunItem, error)
 	// Prune deletes runs not updated since before, with their items.
@@ -85,7 +86,7 @@ const runParam = "(SELECT ?::text)"
 var savedColumns = []string{
 	"kind", "parent_id", "path", "depth", "label", "url", "data", "state", "attempt", "max_attempts",
 	"worker", "queued_at", "queue_seq", "started_at", "finished_at", "duration_ms", "error", "error_class",
-	"warnings", "attempts", "last_seq",
+	"warnings", "attempts", "last_seq", "changed",
 }
 
 // IsProblem: the state counts towards ProblemsBelow of the items above.
@@ -528,7 +529,7 @@ func orderBy(sort string) string {
 
 const itemColumns = `i.run_name, i.id, i.kind, i.parent_id, i.path, i.depth, i.label, i.url, i.data, i.state,
 	i.attempt, i.max_attempts, i.worker, i.queued_at, i.queue_seq, i.started_at, i.finished_at, i.duration_ms,
-	i.error, i.error_class, i.warnings, i.attempts, i.last_seq, i.children, i.problems_below`
+	i.error, i.error_class, i.warnings, i.attempts, i.last_seq, i.changed, i.children, i.problems_below`
 
 func (r *ScrapeProgressRepository) ListItems(ctx context.Context, run string, q ItemQuery) (page *ItemPage, err error) {
 	start := time.Now()
@@ -732,15 +733,17 @@ func (r *ScrapeProgressRepository) GetItems(ctx context.Context, run string, ids
 	return items, err
 }
 
-func (r *ScrapeProgressRepository) ItemsSince(ctx context.Context, run string, seq int64, limit int) (rows []ItemRow, err error) {
+func (r *ScrapeProgressRepository) ItemsSince(ctx context.Context, run string, cursor int64, limit int) (rows []ItemRow, err error) {
 	start := time.Now()
 	defer func() { observe(start, "scrape_run_item", metrics_lib.DatabaseMetricMethodSelect, err) }()
 	tx := r.db.DB.WithContext(ctx)
+	// An item not touched since changed was kept goes by its last_seq,
+	// which was the run's cursor then.
 	err = tx.Raw(`
 		SELECT `+itemColumns+`, TRUE AS matches
 		FROM scrape_run_item i
-		WHERE i.run_name = ? AND i.last_seq > ?
-		ORDER BY i.last_seq LIMIT ?`, run, seq, limit).Scan(&rows).Error
+		WHERE i.run_name = ? AND (i.changed > ? OR (i.changed = 0 AND i.last_seq > ?))
+		ORDER BY CASE WHEN i.changed > 0 THEN i.changed ELSE i.last_seq END, i.id LIMIT ?`, run, cursor, cursor, limit).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

@@ -1,7 +1,9 @@
 package scrape_progress
 
 import (
+	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"time"
 
@@ -24,7 +26,7 @@ func ptr[T any](v T) *T { return &v }
 
 // FoldRun applies an event to the run's own fields.
 func FoldRun(run *repo.ScrapeRun, ev Event) {
-	p := readPasses(run)
+	p := readPasses(context.Background(), run)
 	foldRun(run, p, ev)
 	p.apply(run)
 }
@@ -238,9 +240,18 @@ func FoldItem(runName string, item *repo.ScrapeRunItem, ev Event, parent *repo.S
 // FoldBatch folds one run's events, in order, into the run and the items it
 // already has, and returns every item the batch touched.
 func FoldBatch(run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events []Event) []*repo.ScrapeRunItem {
+	return FoldBatchCtx(context.Background(), run, items, events)
+}
+
+// FoldBatchCtx is FoldBatch, logging to ctx's logger.
+func FoldBatchCtx(ctx context.Context, run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events []Event) []*repo.ScrapeRunItem {
 	touched := map[string]bool{}
 	var order []string
-	passes := readPasses(run)
+	passes := readPasses(ctx, run)
+	was := map[string]repo.ScrapeRunItem{}
+	// at is each item's last event in the batch, by the run's count: one
+	// event per count, so no two items share one.
+	at := map[string]int64{}
 	for _, ev := range events {
 		foldRun(run, passes, ev)
 		if ev.ID == "" {
@@ -250,13 +261,24 @@ func FoldBatch(run *repo.ScrapeRun, items map[string]*repo.ScrapeRunItem, events
 		if ev.Parent != nil {
 			parent = items[*ev.Parent]
 		}
-		items[ev.ID] = FoldItem(run.Name, items[ev.ID], ev, parent)
 		if !touched[ev.ID] {
 			touched[ev.ID] = true
 			order = append(order, ev.ID)
+			if cur := items[ev.ID]; cur != nil {
+				was[ev.ID] = *cur
+			}
 		}
+		items[ev.ID] = FoldItem(run.Name, items[ev.ID], ev, parent)
+		at[ev.ID] = run.Events
 	}
 	passes.apply(run)
+	// The live stream pages by Changed; a redelivery that changed nothing is
+	// not news.
+	for _, id := range order {
+		if before, ok := was[id]; !ok || !sameItem(before, *items[id]) {
+			items[id].Changed = at[id]
+		}
+	}
 	out := make([]*repo.ScrapeRunItem, 0, len(order))
 	for _, id := range order {
 		out = append(out, items[id])
@@ -282,4 +304,35 @@ func BatchIDs(events []Event) []string {
 		}
 	}
 	return ids
+}
+
+// sameItem: a and b differ in nothing a fold writes. Times are compared as
+// instants and JSON as values: a row read back from Postgres has them in
+// another form than the fold left them.
+func sameItem(a, b repo.ScrapeRunItem) bool {
+	return a.Kind == b.Kind && sameStr(a.ParentID, b.ParentID) && a.Path == b.Path && a.Depth == b.Depth &&
+		a.Label == b.Label && a.URL == b.URL && a.State == b.State && a.Attempt == b.Attempt &&
+		a.MaxAttempts == b.MaxAttempts && a.Worker == b.Worker && a.QueuedAt.Equal(b.QueuedAt) &&
+		a.QueueSeq == b.QueueSeq && sameTime(a.StartedAt, b.StartedAt) && sameTime(a.FinishedAt, b.FinishedAt) &&
+		a.DurationMs == b.DurationMs && a.Error == b.Error && a.ErrorClass == b.ErrorClass && a.LastSeq == b.LastSeq &&
+		sameJSON(a.Data, b.Data) && sameJSON(a.Warnings, b.Warnings) && sameJSON(a.Attempts, b.Attempts)
+}
+
+func sameStr(a, b *string) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
+func sameTime(a, b *time.Time) bool {
+	return (a == nil) == (b == nil) && (a == nil || a.Equal(*b))
+}
+
+func sameJSON(a, b string) bool {
+	if a == b {
+		return true
+	}
+	var x, y any
+	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }

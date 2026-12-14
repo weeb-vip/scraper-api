@@ -86,6 +86,11 @@ type ScrapeRunItem struct {
 	Warnings    string `gorm:"type:jsonb"`
 	Attempts    string `gorm:"type:jsonb"`
 	LastSeq     int64
+	// Changed is the run's event count (scrape_run.events) when an event
+	// last touched the item: what the live stream pages by. seq cannot, as an
+	// older scraper restarts it in each process of a run. 0 for an item last
+	// touched before this was kept; last_seq stands in for it then.
+	Changed int64
 	// Children is how many items this one queued directly, and
 	// ProblemsBelow how many below it are failed or retrying. The fold keeps
 	// them (see Fold); saving an item never overwrites them.

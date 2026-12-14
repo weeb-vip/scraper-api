@@ -24,6 +24,22 @@ func (h *handler) requireProgress(w http.ResponseWriter) bool {
 	return true
 }
 
+// jobState is what the run's Job says, for the progress service to weigh
+// against the run's events.
+func jobState(run *scrape_jobs.Run) scrape_progress.JobState {
+	job := scrape_progress.JobState{
+		FinishedAt: run.FinishedAt,
+		Running:    run.Status == scrape_jobs.StatusRunning || run.Status == scrape_jobs.StatusPending,
+		CreatedAt:  run.CreatedAt,
+	}
+	if job.FinishedAt == nil && run.Archived {
+		// The Job is gone without a recorded end: it is not coming back.
+		job.FinishedAt = &run.CreatedAt
+		job.Running = false
+	}
+	return job
+}
+
 // summary: GET /{name}/summary -- counts by state and kind, the
 // known-against-finished series, throughput and the ETA.
 func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
@@ -35,17 +51,7 @@ func (h *handler) summary(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	job := scrape_progress.JobState{
-		FinishedAt: run.FinishedAt,
-		Running:    run.Status == scrape_jobs.StatusRunning || run.Status == scrape_jobs.StatusPending,
-		CreatedAt:  run.CreatedAt,
-	}
-	if job.FinishedAt == nil && run.Archived {
-		// The Job is gone without a recorded end: it is not coming back.
-		job.FinishedAt = &run.CreatedAt
-		job.Running = false
-	}
-	summary, err := h.progress.Summary(r.Context(), run.Name, job)
+	summary, err := h.progress.Summary(r.Context(), run.Name, jobState(run))
 	if err != nil {
 		writeError(w, r, err)
 		return

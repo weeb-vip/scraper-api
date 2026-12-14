@@ -22,6 +22,7 @@ type stubProgress struct {
 	mu          sync.Mutex
 	itemsReq    scrape_progress.ItemsRequest
 	summaryJob  scrape_progress.JobState
+	changesJob  []scrape_progress.JobState
 	plan        scrape_progress.RetryPlan
 	changes     []scrape_progress.Changes
 	cancelled   string
@@ -48,11 +49,12 @@ func (s *stubProgress) Item(_ context.Context, _, id string) (*scrape_progress.I
 	}
 	return &scrape_progress.ItemDetail{Item: scrape_progress.ItemView{ID: id}}, nil
 }
-func (s *stubProgress) Changes(_ context.Context, _ string, since int64, _ int) (*scrape_progress.Changes, error) {
+func (s *stubProgress) Changes(_ context.Context, _ string, since int64, _ int, job scrape_progress.JobState) (*scrape_progress.Changes, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.changesJob = append(s.changesJob, job)
 	if len(s.changes) == 0 {
-		return &scrape_progress.Changes{LastSeq: since}, nil
+		return &scrape_progress.Changes{Cursor: since}, nil
 	}
 	c := s.changes[0]
 	s.changes = s.changes[1:]
@@ -204,7 +206,7 @@ func TestLogsCarryProgressEvents(t *testing.T) {
 	block := make(chan struct{})
 	svc := &blockingService{stubService: stubService{}, block: block}
 	progress := &stubProgress{changes: []scrape_progress.Changes{
-		{LastSeq: 12, Counts: scrape_progress.Counts{Known: 3}, Items: []scrape_progress.ItemView{{ID: "anime:1", State: "running", LastSeq: 12}}},
+		{Cursor: 12, LastSeq: 3, Counts: scrape_progress.Counts{Known: 3}, Items: []scrape_progress.ItemView{{ID: "anime:1", State: "running", LastSeq: 3, Changed: 12}}},
 	}}
 	h := &handler{svc: svc, progress: progress, heartbeat: time.Hour, progressEvery: 5 * time.Millisecond}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.logs(w, r) }))
@@ -224,6 +226,10 @@ func TestLogsCarryProgressEvents(t *testing.T) {
 		require.NoError(t, err)
 	}
 	close(block)
-	assert.True(t, strings.HasPrefix(string(buf), "event: progress\ndata: {\"lastSeq\":12,"), string(buf))
+	assert.True(t, strings.HasPrefix(string(buf), "event: progress\ndata: {\"cursor\":12,"), string(buf))
 	assert.Contains(t, string(buf), `"id":"anime:1"`)
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	require.NotEmpty(t, progress.changesJob)
+	assert.True(t, progress.changesJob[0].Running, "the stream asks with the Job's state, as the summary does")
 }

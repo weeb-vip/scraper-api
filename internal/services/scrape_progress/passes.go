@@ -1,11 +1,14 @@
 package scrape_progress
 
 import (
+	"context"
 	"encoding/json"
 	"sort"
 	"time"
 
 	repo "github.com/weeb-vip/scraper-api/internal/db/repositories/scrape_progress"
+	"github.com/weeb-vip/scraper-api/internal/logger"
+	"go.uber.org/zap"
 )
 
 // A run can be several passes of the scraper under one SCRAPE_RUN: the
@@ -29,6 +32,9 @@ type Mark struct {
 	Deduped int  `json:"deduped,omitempty"`
 	N       int  `json:"n,omitempty"`
 	More    bool `json:"more,omitempty"`
+	// Legacy: made from a row folded before passes were kept, not from an
+	// event; the event it stands for replaces it when it is redelivered.
+	Legacy bool `json:"legacy,omitempty"`
 }
 
 func (m Mark) before(o Mark) bool {
@@ -36,36 +42,54 @@ func (m Mark) before(o Mark) bool {
 }
 
 // Passes is what scrape_run.passes keeps: every run.started and run.summary
-// the run has had, and each pass's newest run.expected.
+// the run has had, each pass's newest run.expected, and the run's latest
+// event (by time), which tells a restarted seq.
 type Passes struct {
 	Starts   []Mark `json:"starts"`
 	Ends     []Mark `json:"ends"`
 	Expected []Mark `json:"expected,omitempty"`
+	Latest   *Mark  `json:"latest,omitempty"`
 }
 
 // readPasses reads the run's passes. A run recorded before passes were kept
 // (passes NULL) starts from what its row says: its run.summary, if it had
-// one, and its run.expected.
-func readPasses(run *repo.ScrapeRun) *Passes {
+// one, its run.expected, and its last event.
+func readPasses(ctx context.Context, run *repo.ScrapeRun) *Passes {
 	p := &Passes{}
 	if run.Passes != nil {
-		if json.Unmarshal([]byte(*run.Passes), p) == nil {
+		err := json.Unmarshal([]byte(*run.Passes), p)
+		if err == nil {
 			return p
 		}
+		logger.FromCtx(ctx).Warn("unreadable scrape_run.passes; folding on from the row",
+			zap.String("run", run.Name), zap.Error(err))
 		p = &Passes{}
 	}
+	if run.LastEventAt != nil {
+		p.Latest = &Mark{Seq: run.LastSeq, Ts: run.LastEventAt.UnixMilli(), Legacy: true}
+	}
 	if run.EndedAt != nil {
-		p.Ends = append(p.Ends, Mark{Ts: run.EndedAt.UnixMilli(), Deduped: run.Deduped})
+		p.Ends = append(p.Ends, Mark{Seq: run.LastSeq, Ts: run.EndedAt.UnixMilli(), Deduped: run.Deduped, Legacy: true})
 	}
 	if run.Expected != nil {
-		p.Expected = append(p.Expected, Mark{Seq: run.ExpectedSeq, N: *run.Expected, More: run.ExpectedMore})
+		ts := int64(0)
+		if run.LastEventAt != nil {
+			ts = run.LastEventAt.UnixMilli()
+		}
+		p.Expected = append(p.Expected, Mark{Seq: run.ExpectedSeq, Ts: ts, N: *run.Expected, More: run.ExpectedMore, Legacy: true})
 	}
 	return p
 }
 
+// addMark adds m to the set, once. A legacy mark at m's time is the event
+// m redelivered: m replaces it.
 func addMark(list []Mark, m Mark) []Mark {
-	for _, x := range list {
+	for i, x := range list {
 		if x.Seq == m.Seq && x.Ts == m.Ts {
+			return list
+		}
+		if x.Legacy && x.Ts == m.Ts {
+			list[i] = m
 			return list
 		}
 	}
@@ -81,9 +105,13 @@ func (p *Passes) passOf(m Mark) int {
 	return i - 1
 }
 
-// note records a run-level event.
+// note records an event.
 func (p *Passes) note(ev Event) {
 	m := Mark{Seq: ev.Seq, Ts: ev.Ts}
+	if p.Latest == nil || p.Latest.Ts < m.Ts || (p.Latest.Ts == m.Ts && p.Latest.Seq < m.Seq) {
+		latest := m
+		p.Latest = &latest
+	}
 	switch ev.Ev {
 	case EvRunStarted:
 		p.Starts = addMark(p.Starts, m)
@@ -97,19 +125,21 @@ func (p *Passes) note(ev Event) {
 }
 
 // expectedByPass is each pass's newest run.expected, keyed by pass index.
+// Within a pass seq orders them (as the run's expected_seq did): a stale
+// estimate folded late never replaces a newer one.
 func (p *Passes) expectedByPass() map[int]Mark {
 	out := map[int]Mark{}
 	for _, m := range p.Expected {
 		i := p.passOf(m)
-		if cur, ok := out[i]; !ok || cur.before(m) {
+		if cur, ok := out[i]; !ok || cur.Seq < m.Seq || (cur.Seq == m.Seq && cur.Ts < m.Ts) {
 			out[i] = m
 		}
 	}
 	return out
 }
 
-// prune keeps only each pass's newest run.expected: a sync sends one per
-// page of its query, and only the last says anything.
+// prune keeps only each pass's newest run.expected: a sync sends one each
+// time its estimate changes, and only the last says anything.
 func (p *Passes) prune() {
 	if len(p.Expected) <= 1 {
 		return
@@ -123,16 +153,18 @@ func (p *Passes) prune() {
 	p.Expected = list
 }
 
-// ended is when the run ended, or nil while it has not: it has a
-// run.summary, nothing it sent is later than its last one, and every pass
-// that started has one.
-func (p *Passes) ended(lastEventAt *time.Time) *time.Time {
+// ended is when the run's events say it ended, or nil while they do not:
+// it has a run.summary, every pass that started has one, and no pass began
+// after the last -- by a run.started, or, from a scraper that restarts seq
+// at 1 in each process, by a later event with a lower seq than the summary's
+// (a new process whose run.started was lost). A late event of the same
+// process, or a clock a millisecond off, does not reopen it.
+func (p *Passes) ended() *time.Time {
 	if len(p.Ends) == 0 {
 		return nil
 	}
 	last := p.Ends[len(p.Ends)-1]
-	if lastEventAt != nil && lastEventAt.UnixMilli() > last.Ts {
-		// Something came after the last summary: another pass is running.
+	if l := p.Latest; l != nil && l.Ts > last.Ts && l.Seq < last.Seq {
 		return nil
 	}
 	closed := map[int]bool{}
@@ -147,10 +179,48 @@ func (p *Passes) ended(lastEventAt *time.Time) *time.Time {
 	return ptr(time.UnixMilli(last.Ts).UTC())
 }
 
+// dropLegacyStarts drops a legacy start (one the migration guessed from a
+// pass's first item) once the pass's own run.started is in: starts with no
+// run.summary between them are one pass.
+func (p *Passes) dropLegacyStarts() {
+	if len(p.Starts) < 2 {
+		return
+	}
+	var keep []Mark
+	group := []Mark{}
+	flush := func() {
+		real := false
+		for _, m := range group {
+			real = real || !m.Legacy
+		}
+		for _, m := range group {
+			if !real || !m.Legacy {
+				keep = append(keep, m)
+			}
+		}
+		group = group[:0]
+	}
+	e := 0
+	for _, m := range p.Starts {
+		ended := false
+		for e < len(p.Ends) && p.Ends[e].before(m) {
+			ended = true
+			e++
+		}
+		if ended && len(group) > 0 {
+			flush()
+		}
+		group = append(group, m)
+	}
+	flush()
+	p.Starts = keep
+}
+
 // apply sets the run's fields the passes decide, and stores them.
 func (p *Passes) apply(run *repo.ScrapeRun) {
+	p.dropLegacyStarts()
 	p.prune()
-	run.EndedAt = p.ended(run.LastEventAt)
+	run.EndedAt = p.ended()
 	run.PassesStarted, run.PassesEnded = len(p.Starts), len(p.Ends)
 	deduped := 0
 	for _, m := range p.Ends {

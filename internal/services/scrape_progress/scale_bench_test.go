@@ -86,7 +86,7 @@ func TestScaleTimings(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, err = svc.Changes(ctx, run, r.LastSeq-100, 300)
+			_, err = svc.Changes(ctx, run, r.Events-100, 300, JobState{})
 			return err
 		})
 	}

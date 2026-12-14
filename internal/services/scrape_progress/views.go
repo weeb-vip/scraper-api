@@ -56,6 +56,9 @@ type ItemView struct {
 	Attempts  []Attempt `json:"attempts,omitempty"`
 	// LastSeq is the seq of the event that last changed the item.
 	LastSeq int64 `json:"lastSeq"`
+	// Changed is the live stream's cursor when the item last changed (see
+	// Changes.Cursor).
+	Changed int64 `json:"changed"`
 }
 
 func viewOf(item repo.ScrapeRunItem) ItemView {
@@ -79,6 +82,10 @@ func viewOf(item repo.ScrapeRunItem) ItemView {
 		Retryable:   item.State == repo.StateFailed && retryKinds[item.Kind],
 		Children:    item.Children,
 		LastSeq:     item.LastSeq,
+		Changed:     item.Changed,
+	}
+	if v.Changed == 0 {
+		v.Changed = item.LastSeq
 	}
 	if item.Warnings != "" {
 		_ = json.Unmarshal([]byte(item.Warnings), &v.Warnings)

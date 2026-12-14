@@ -112,3 +112,7 @@ func TestSummaryStartsAtTheJobWithoutAStart(t *testing.T) {
 	assert.Equal(t, created, *sum.StartedAt)
 	assert.Equal(t, created, r.bucketStart)
 }
+
+func (r *summaryRepo) ItemsSince(context.Context, string, int64, int) ([]repo.ItemRow, error) {
+	return nil, nil
+}

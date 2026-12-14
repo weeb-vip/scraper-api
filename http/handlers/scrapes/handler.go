@@ -241,7 +241,8 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 
 	// Check the run exists first, so a bad name is a 404 rather than an
 	// event stream that ends at once.
-	if _, err := h.svc.Get(r.Context(), name); err != nil {
+	run, err := h.svc.Get(r.Context(), name)
+	if err != nil {
 		writeError(w, r, err)
 		return
 	}
@@ -286,7 +287,7 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 	var progress *progressFeed
 	if h.progress != nil {
 		since, _ := strconv.ParseInt(q.Get("since"), 10, 64)
-		progress = &progressFeed{svc: h.progress, name: name, since: since, sse: sse}
+		progress = &progressFeed{svc: h.progress, name: name, since: since, sse: sse, job: jobState(run)}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -305,10 +306,13 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	err := h.svc.StreamLogs(r.Context(), name, opts, func(ev scrape_jobs.Event) error {
+	err = h.svc.StreamLogs(r.Context(), name, opts, func(ev scrape_jobs.Event) error {
 		data := ev.Data
 		if ev.Type == scrape_jobs.EventEnd && progress != nil {
 			// The last items before the end, so the page settles on them.
+			if ev.Run != nil {
+				progress.setJob(jobState(ev.Run))
+			}
 			progress.send(r.Context())
 		}
 		if ev.Type == scrape_jobs.EventEnd {
@@ -328,24 +332,34 @@ func (h *handler) logs(w http.ResponseWriter, r *http.Request) {
 
 // progressFeed sends what changed since the last progress event.
 type progressFeed struct {
-	mu    sync.Mutex
-	svc   scrape_progress.ScrapeProgressServiceImpl
-	name  string
+	mu   sync.Mutex
+	svc  scrape_progress.ScrapeProgressServiceImpl
+	name string
+	// since is the cursor sent last (Changes.Cursor).
 	since int64
 	sse   *sseWriter
+	// job is what the run's Job said last, so the stream's "ended" is the
+	// summary's.
+	job scrape_progress.JobState
+}
+
+func (p *progressFeed) setJob(job scrape_progress.JobState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.job = job
 }
 
 func (p *progressFeed) send(ctx context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	changes, err := p.svc.Changes(ctx, p.name, p.since, progressBatch)
+	changes, err := p.svc.Changes(ctx, p.name, p.since, progressBatch, p.job)
 	if err != nil {
 		if ctx.Err() == nil {
 			logger.FromCtx(ctx).Warn("scrape progress check failed", zap.String("run", p.name), zap.Error(err))
 		}
 		return
 	}
-	if changes.LastSeq <= p.since {
+	if changes.Cursor <= p.since {
 		return
 	}
 	b, err := json.Marshal(changes)
@@ -353,10 +367,10 @@ func (p *progressFeed) send(ctx context.Context) {
 		return
 	}
 	if p.sse.event("progress", string(b)) == nil {
-		p.since = changes.LastSeq
+		p.since = changes.Cursor
 		if changes.More && len(changes.Items) > 0 {
 			// Not everything fitted: next time, carry on from the last sent.
-			p.since = changes.Items[len(changes.Items)-1].LastSeq
+			p.since = changes.Items[len(changes.Items)-1].Changed
 		}
 	}
 }
