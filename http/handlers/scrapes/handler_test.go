@@ -256,7 +256,7 @@ func TestLogsStreamsServerSentEvents(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "event: status\ndata: waiting for the pod to start\n\n"+
 		"event: log\ndata: {\"level\":\"info\",\"message\":\"scraping https://myanimelist.net/anime/1\"}\n\n"+
-		"event: end\ndata: {\"name\":\"r\",\"kind\":\"\",\"summary\":\"\",\"cronJob\":\"\",\"scheduled\":false,\"status\":\"succeeded\",\"createdAt\":\"0001-01-01T00:00:00Z\"}\n\n",
+		"event: end\ndata: {\"name\":\"r\",\"kind\":\"\",\"summary\":\"\",\"cronJob\":\"\",\"scheduled\":false,\"reportsProgress\":false,\"status\":\"succeeded\",\"createdAt\":\"0001-01-01T00:00:00Z\"}\n\n",
 		string(body))
 }
 

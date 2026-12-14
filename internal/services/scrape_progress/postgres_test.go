@@ -21,7 +21,7 @@ import (
 )
 
 // migrations are the scrape progress migrations, oldest first.
-var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale"}
+var migrations = []string{"20261212000000_scrape_progress", "20261212120000_scrape_progress_scale", "20261213000000_scrape_run_reports_progress"}
 
 // Runs the repository's SQL against a real Postgres. Set
 // SCRAPE_PROGRESS_TEST_DSN to a scratch database, e.g.
@@ -255,6 +255,15 @@ func TestPostgresFoldAndQueries(t *testing.T) {
 	assert.Equal(t, "Season WINTER_2027", archived.Summary)
 	assert.Equal(t, "scrape-seasonal-1-abcde", archived.Pod)
 	assert.Equal(t, []string{"/usr/src/app/main.js", "seasonal", "--season", "WINTER_2027", "--headless", "--limit", "2"}, archived.Command)
+	assert.False(t, archived.ReportsProgress)
+
+	// A run relabelled while its Job is still there rewrites its record.
+	runs[0].Scheduled, runs[0].ReportsProgress = true, true
+	require.NoError(t, svc.Decorate(ctx, runs))
+	archived, err = svc.ArchivedRun(ctx, "scrape-seasonal-1")
+	require.NoError(t, err)
+	assert.True(t, archived.Scheduled)
+	assert.True(t, archived.ReportsProgress)
 
 	list, err := svc.Archived(ctx, nil, t0.Add(-time.Hour), 10)
 	require.NoError(t, err)

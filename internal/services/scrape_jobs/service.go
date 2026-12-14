@@ -35,6 +35,15 @@ const (
 	// envRun tells the scraper its run's name, for its progress events'
 	// subject (scrape.runs.<run>.items).
 	envRun = "SCRAPE_RUN"
+	// envNats is where the scraper sends those events. It reports progress
+	// only with both set.
+	envNats = "NATSURL"
+	// annoInstantiate is what kubectl (and Trigger) put on a Job made from a
+	// CronJob by hand; the CronJob controller's own Jobs do not carry it.
+	annoInstantiate = "cronjob.kubernetes.io/instantiate"
+	// triggeredByKubectl names who started a run made with
+	// `kubectl create job --from=cronjob/...`: the Job does not say who.
+	triggeredByKubectl = "kubectl"
 
 	defaultTTL   = int32(48 * 60 * 60)
 	defaultLimit = 50
@@ -75,15 +84,18 @@ type Run struct {
 	CronJob string `json:"cronJob"`
 	// Request is the scrape request that started this run with others,
 	// when it was started by one.
-	Request     string     `json:"request,omitempty"`
-	Scheduled   bool       `json:"scheduled"`
-	TriggeredBy string     `json:"triggeredBy,omitempty"`
-	Status      Status     `json:"status"`
-	Reason      string     `json:"reason,omitempty"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
-	Pod         string     `json:"pod,omitempty"`
-	Command     []string   `json:"command,omitempty"`
+	Request     string `json:"request,omitempty"`
+	Scheduled   bool   `json:"scheduled"`
+	TriggeredBy string `json:"triggeredBy,omitempty"`
+	// ReportsProgress: the run's scraper sends per-item progress events,
+	// so its items appear once it starts. False for runs that only log.
+	ReportsProgress bool       `json:"reportsProgress"`
+	Status          Status     `json:"status"`
+	Reason          string     `json:"reason,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
+	Pod             string     `json:"pod,omitempty"`
+	Command         []string   `json:"command,omitempty"`
 	// Progress is the item counts from the scraper's progress events, when
 	// there are any. Filled in by the HTTP layer from scrape_progress.
 	Progress *RunProgress `json:"progress,omitempty"`
@@ -465,7 +477,7 @@ func (s *ScrapeJobService) buildJob(cron *batchv1.CronJob, plan JobPlan, trigger
 				annoSummary:     plan.Summary,
 				annoTriggeredBy: triggeredBy,
 				// What kubectl sets on a Job made from a CronJob.
-				"cronjob.kubernetes.io/instantiate": "manual",
+				annoInstantiate: "manual",
 			},
 		},
 		Spec: spec,
@@ -852,20 +864,30 @@ func copyLines(r io.Reader, emit func(Event) error) error {
 
 func (s *ScrapeJobService) toRun(job batchv1.Job, pod *corev1.Pod) Run {
 	run := Run{
-		Name:        job.Name,
-		Kind:        job.Labels[labelKind],
-		Summary:     job.Annotations[annoSummary],
-		CronJob:     job.Labels[labelBase],
-		Request:     job.Labels[labelRequest],
-		TriggeredBy: job.Annotations[annoTriggeredBy],
-		CreatedAt:   job.CreationTimestamp.Time,
-		Status:      StatusPending,
+		Name:            job.Name,
+		Kind:            job.Labels[labelKind],
+		Summary:         job.Annotations[annoSummary],
+		CronJob:         job.Labels[labelBase],
+		Request:         job.Labels[labelRequest],
+		TriggeredBy:     job.Annotations[annoTriggeredBy],
+		CreatedAt:       job.CreationTimestamp.Time,
+		Status:          StatusPending,
+		ReportsProgress: reportsProgress(job.Spec.Template.Spec),
 	}
 	if run.CronJob == "" {
 		run.CronJob = owningCronJob(job)
-		run.Scheduled = true
 		run.Kind = string(KindCronJob)
-		run.Summary = "Scheduled run of " + run.CronJob
+		if job.Annotations[annoInstantiate] == "manual" {
+			// `kubectl create job --from=cronjob/...`: a run of the CronJob,
+			// but not one its schedule started.
+			run.Summary = "Manual run of " + run.CronJob
+			if run.TriggeredBy == "" {
+				run.TriggeredBy = triggeredByKubectl
+			}
+		} else {
+			run.Scheduled = true
+			run.Summary = "Scheduled run of " + run.CronJob
+		}
 	}
 	if cs := job.Spec.Template.Spec.Containers; len(cs) > 0 {
 		run.Command = append(append([]string{}, cs[0].Command...), cs[0].Args...)
@@ -938,6 +960,36 @@ func waitingReason(pod corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+// reportsProgress is true when a container of the pod has what the scraper
+// needs to send progress events: SCRAPE_RUN and NATSURL. SCRAPE_RUN is what
+// sets the runs apart -- the scrape CronJobs all get NATSURL from their
+// ConfigMap, but only those that set SCRAPE_RUN report. NATSURL may come from
+// an envFrom ConfigMap or Secret, which this service has no right to read, so
+// an envFrom counts as having it; a NATSURL set empty in env does not.
+func reportsProgress(spec corev1.PodSpec) bool {
+	for _, c := range spec.Containers {
+		run, _ := envOf(c, envRun)
+		if !run {
+			continue
+		}
+		if nats, explicit := envOf(c, envNats); nats || (!explicit && len(c.EnvFrom) > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// envOf reports whether the container's env sets name to something (a value
+// or a reference), and whether it lists name at all.
+func envOf(c corev1.Container, name string) (set bool, listed bool) {
+	for _, e := range c.Env {
+		if e.Name == name {
+			return e.Value != "" || e.ValueFrom != nil, true
+		}
+	}
+	return false, false
 }
 
 func owningCronJob(job batchv1.Job) string {

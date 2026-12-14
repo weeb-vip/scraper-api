@@ -446,16 +446,17 @@ func (s *ScrapeProgressService) Decorate(ctx context.Context, runs []scrape_jobs
 
 func metaOf(run scrape_jobs.Run) repo.ScrapeRun {
 	meta := repo.ScrapeRun{
-		Name:        run.Name,
-		Kind:        run.Kind,
-		Summary:     run.Summary,
-		TriggeredBy: run.TriggeredBy,
-		CronJob:     run.CronJob,
-		Scheduled:   run.Scheduled,
-		Command:     strings.Join(run.Command, " "),
-		Pod:         run.Pod,
-		CreatedAt:   run.CreatedAt,
-		FinishedAt:  run.FinishedAt,
+		Name:            run.Name,
+		Kind:            run.Kind,
+		Summary:         run.Summary,
+		TriggeredBy:     run.TriggeredBy,
+		CronJob:         run.CronJob,
+		Scheduled:       run.Scheduled,
+		ReportsProgress: run.ReportsProgress,
+		Command:         strings.Join(run.Command, " "),
+		Pod:             run.Pod,
+		CreatedAt:       run.CreatedAt,
+		FinishedAt:      run.FinishedAt,
 	}
 	if run.Status == scrape_jobs.StatusSucceeded || run.Status == scrape_jobs.StatusFailed {
 		meta.Status = string(run.Status)
@@ -466,6 +467,7 @@ func metaOf(run scrape_jobs.Run) repo.ScrapeRun {
 
 func metaChanged(rec repo.ScrapeRun, meta repo.ScrapeRun) bool {
 	return rec.Summary != meta.Summary || rec.Kind != meta.Kind || rec.TriggeredBy != meta.TriggeredBy ||
+		rec.Scheduled != meta.Scheduled || rec.ReportsProgress != meta.ReportsProgress ||
 		(meta.Pod != "" && rec.Pod != meta.Pod) ||
 		(meta.Status != "" && rec.Status != meta.Status) ||
 		(meta.Command != "" && rec.Command != meta.Command) ||
@@ -474,18 +476,19 @@ func metaChanged(rec repo.ScrapeRun, meta repo.ScrapeRun) bool {
 
 func (s *ScrapeProgressService) archivedRun(rec repo.ScrapeRun, c *Counts) scrape_jobs.Run {
 	run := scrape_jobs.Run{
-		Name:        rec.Name,
-		Kind:        rec.Kind,
-		Summary:     rec.Summary,
-		CronJob:     rec.CronJob,
-		Scheduled:   rec.Scheduled,
-		TriggeredBy: rec.TriggeredBy,
-		Status:      scrape_jobs.Status(rec.Status),
-		Reason:      rec.Reason,
-		CreatedAt:   rec.CreatedAt,
-		FinishedAt:  rec.FinishedAt,
-		Pod:         rec.Pod,
-		Archived:    true,
+		Name:            rec.Name,
+		Kind:            rec.Kind,
+		Summary:         rec.Summary,
+		CronJob:         rec.CronJob,
+		Scheduled:       rec.Scheduled,
+		TriggeredBy:     rec.TriggeredBy,
+		ReportsProgress: rec.ReportsProgress,
+		Status:          scrape_jobs.Status(rec.Status),
+		Reason:          rec.Reason,
+		CreatedAt:       rec.CreatedAt,
+		FinishedAt:      rec.FinishedAt,
+		Pod:             rec.Pod,
+		Archived:        true,
 	}
 	if rec.Command != "" {
 		run.Command = strings.Fields(rec.Command)

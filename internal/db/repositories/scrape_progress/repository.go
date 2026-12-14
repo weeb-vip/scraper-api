@@ -403,6 +403,7 @@ func (r *ScrapeProgressRepository) SaveRunMeta(ctx context.Context, runs []Scrap
 			{Column: clause.Column{Name: "triggered_by"}, Value: gorm.Expr("EXCLUDED.triggered_by")},
 			{Column: clause.Column{Name: "cron_job"}, Value: gorm.Expr("EXCLUDED.cron_job")},
 			{Column: clause.Column{Name: "scheduled"}, Value: gorm.Expr("EXCLUDED.scheduled")},
+			{Column: clause.Column{Name: "reports_progress"}, Value: gorm.Expr("EXCLUDED.reports_progress")},
 			{Column: clause.Column{Name: "command"}, Value: gorm.Expr("CASE WHEN EXCLUDED.command <> '' THEN EXCLUDED.command ELSE scrape_run.command END")},
 			{Column: clause.Column{Name: "created_at"}, Value: gorm.Expr("EXCLUDED.created_at")},
 			{Column: clause.Column{Name: "pod"}, Value: gorm.Expr("CASE WHEN EXCLUDED.pod <> '' THEN EXCLUDED.pod ELSE scrape_run.pod END")},
