@@ -1,6 +1,7 @@
 package scrape_jobs
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -40,6 +41,14 @@ const maxSyncRead = 1_000_000
 
 // --- MyAnimeList -----------------------------------------------------------
 
+// malDataOption is MAL's --data: all of it unless narrowed.
+var malDataOption = Option{ID: "data", Label: "Data to fetch", Help: "The main page is always fetched.", Type: OptionChoices, Default: []string{"main", "characters", "episodes"},
+	Choices: []OptionChoice{
+		{Value: "main", Label: "Main page", Required: true},
+		{Value: "characters", Label: "Characters"},
+		{Value: "episodes", Label: "Episodes", Media: []Media{MediaAnime}},
+	}}
+
 var malSource = Source{
 	ID:           "mal",
 	Label:        "MyAnimeList",
@@ -51,7 +60,8 @@ var malSource = Source{
 			supported(TitlesSeason, "Scrapes the season's MAL page and every anime on it."),
 			supported(TitlesYear, "Re-scrapes every anime we hold for the year."),
 			supported(TitlesIDs, "Scrapes the pasted anime pages."),
-			supported(TitlesUpdated, "Titles whose links were collected in the window (MyAnimeList has no change feed); hours round up to a day."),
+			{Scope: TitlesUpdated, Supported: true, AllNew: true,
+				Note: "Titles whose links were collected in the window (MyAnimeList has no change feed); hours round up to a day."},
 			supported(TitlesCatalog, "Re-scrapes every anime page we have a link for: days of crawling."),
 			supported(TitlesAll, "Collects every anime link from MAL's index, then scrapes them all: days of crawling."),
 		}},
@@ -65,12 +75,7 @@ var malSource = Source{
 		}},
 	},
 	Options: []Option{
-		{ID: "data", Label: "Data to fetch", Help: "The main page is always fetched.", Type: OptionChoices, Default: []string{"main", "characters"},
-			Choices: []OptionChoice{
-				{Value: "main", Label: "Main page", Required: true},
-				{Value: "characters", Label: "Characters"},
-				{Value: "episodes", Label: "Episodes", Media: []Media{MediaAnime}},
-			}},
+		malDataOption,
 		{ID: "concurrency", Label: "Pages at once (1 is gentlest on MAL)", Short: "%d at once",
 			Type: OptionInt, Default: 1, Min: ptr(1), Max: ptr(maxConcurrency)},
 	},
@@ -82,6 +87,19 @@ var malSource = Source{
 		return id, true, err == nil
 	},
 	build: buildMAL,
+	describe: func(r SourceRun) string {
+		if r.Scope != TitlesUpdated {
+			return ""
+		}
+		switch days := windowDays(r.Since); days {
+		case 0:
+			return "All new links"
+		case 1:
+			return "Added in the last day"
+		default:
+			return fmt.Sprintf("Added in the last %d days", days)
+		}
+	},
 }
 
 // buildMAL maps the request onto the MAL trigger kinds, so a request runs
@@ -91,7 +109,7 @@ func buildMAL(c Catalogue, r SourceRun) (JobPlan, error) {
 		Season:      r.Season,
 		Year:        r.Year,
 		Titles:      r.IDs,
-		Data:        r.Options.Strings("data"),
+		Data:        fullDataIsNone(r),
 		Concurrency: r.Options.Int("concurrency"),
 	}
 	switch {
@@ -132,9 +150,22 @@ func buildMAL(c Catalogue, r SourceRun) (JobPlan, error) {
 	return c.planAnime(t)
 }
 
+// fullDataIsNone is the data choices for the scraper: none when they are
+// all of the media's, which the scraper does without --data.
+func fullDataIsNone(r SourceRun) []string {
+	data := r.Options.Strings("data")
+	if len(data) == len(malDataOption.choicesFor(r.Media)) {
+		return nil
+	}
+	return data
+}
+
 // windowDays turns a checked window ("7d", "12h") into whole days, rounding
-// hours up: MAL's --days counts days.
+// hours up: MAL's --days counts days. "all" is 0: every new link.
 func windowDays(window string) int {
+	if window == sinceAll {
+		return 0
+	}
 	n, _ := strconv.Atoi(window[:len(window)-1])
 	if strings.HasSuffix(window, "h") {
 		return (n + 23) / 24
@@ -323,6 +354,8 @@ var mangaUpdatesSource = Source{
 		}},
 	},
 	Options: []Option{limitOption, maxReadOption, dryRunOption},
+	Alongside: []AlongsideNote{{Source: "mangadex",
+		Note: "Runs alongside MangaDex: ties MangaDex makes in this run are refreshed next time."}},
 	title: func(_ Media, raw string) (string, bool, bool) {
 		if mangaUpdatesIDPattern.MatchString(raw) {
 			return raw, false, true

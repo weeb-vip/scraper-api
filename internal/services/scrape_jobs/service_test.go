@@ -472,7 +472,7 @@ func TestRequestStartsOneLabelledRunPerSource(t *testing.T) {
 	assert.Regexp(t, `^req-20261212-100000-[0-9a-f]{6}$`, res.ID)
 	require.Len(t, res.Runs, 2)
 	assert.Equal(t, "seasonal", res.Runs[0].Kind)
-	assert.Equal(t, "Anime · Winter 2027 · MyAnimeList (main, characters)", res.Runs[0].Summary)
+	assert.Equal(t, "Anime · Winter 2027 · MyAnimeList", res.Runs[0].Summary)
 	assert.Equal(t, "anilist", res.Runs[1].Kind)
 	assert.Equal(t, "Anime · Winter 2027 · AniList", res.Runs[1].Summary)
 	for _, run := range res.Runs {
@@ -536,7 +536,7 @@ func TestRequestMALEverythingCollectsThenScrapes(t *testing.T) {
 	c := job.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, []string{"/sbin/tini", "--", "/bin/sh", "-c"}, c.Command)
 	assert.Equal(t, []string{"anime-scraper collect --site myanimelist --headless --limit 1 && " +
-		"anime-scraper scrape --site myanimelist --headless --limit 1 --data main,characters"}, c.Args)
+		"anime-scraper scrape --site myanimelist --headless --limit 1"}, c.Args)
 	assert.Equal(t, "true", job.Spec.Template.Labels[labelPod], "a MAL scrape: spread across nodes")
 
 	svc, client = newService(cronJob("anime-scraper", "node /usr/src/app/main.js scrape new"))
@@ -547,7 +547,7 @@ func TestRequestMALEverythingCollectsThenScrapes(t *testing.T) {
 	c = job.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, []string{"/bin/sh", "-c"}, c.Command)
 	assert.Equal(t, []string{"node /usr/src/app/main.js collect --site myanimelist --headless --limit 1 && " +
-		"node /usr/src/app/main.js scrape --site myanimelist --headless --limit 1 --data main,characters"}, c.Args)
+		"node /usr/src/app/main.js scrape --site myanimelist --headless --limit 1"}, c.Args)
 }
 
 func TestShellJoinQuotes(t *testing.T) {
@@ -590,7 +590,7 @@ func TestPreviewPlansWithoutStarting(t *testing.T) {
 	require.Len(t, runs, 2)
 	assert.Equal(t, PlannedRun{
 		Source: "mal", Kind: "manga", Summary: "Manga · Titles we have · MyAnimeList",
-		Command:   []string{"/sbin/tini", "--", "anime-scraper", "scrape", "manga", "--headless", "--limit", "1", "--data", "main,characters"},
+		Command:   []string{"/sbin/tini", "--", "anime-scraper", "scrape", "manga", "--headless", "--limit", "1"},
 		Note:      "Re-scrapes every manga page we have a link for: days of crawling.",
 		Exclusive: true,
 	}, runs[0])
@@ -601,6 +601,27 @@ func TestPreviewPlansWithoutStarting(t *testing.T) {
 
 	_, err = svc.Preview(ctx, ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesSeason}, Sources: []SourceSelection{{ID: "anilist"}}})
 	assert.ErrorIs(t, err, ErrInvalidTrigger)
+}
+
+func TestMissingCronJobIsTheRequestsFault(t *testing.T) {
+	ctx := context.Background()
+	svc, client := newService(goCronJob()) // no tvdb-sync
+	req := ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "tvdb"}}}
+	_, err := svc.Request(ctx, req, "a")
+	require.ErrorIs(t, err, ErrInvalidTrigger)
+	assert.Contains(t, err.Error(), "CronJob tvdb-sync does not exist")
+	jobs, _ := client.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
+	assert.Empty(t, jobs.Items, "nothing started")
+
+	runs, err := svc.Preview(ctx, req)
+	require.NoError(t, err, "the preview keeps the other plans")
+	require.Len(t, runs, 2)
+	assert.NotEmpty(t, runs[0].Command)
+	assert.Empty(t, runs[0].Error)
+	assert.Empty(t, runs[1].Command)
+	assert.Equal(t, "CronJob tvdb-sync does not exist in "+ns, runs[1].Error)
+	assert.Equal(t, "Anime · Titles we have · TheTVDB", runs[1].Summary)
 }
 
 func TestRequestUndoesAPartialStart(t *testing.T) {

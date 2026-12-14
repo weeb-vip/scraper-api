@@ -92,7 +92,8 @@ A scrape request asks the same three things whatever the source:
 `scope.type` is `season` (with `season`, `year`), `year` (`year`), `ids`
 (`titles`: URLs or ids of any picked source; a URL goes to the source it
 names, a bare id to the one picked source it fits), `updated` (`since`:
-`7d`, `12h`), `catalog` (the titles we have) or `all`. Each source is one
+`1d` to `365d`, or hours like `12h`; `all` for every new link where the
+registry allows it, MyAnimeList only), `catalog` (the titles we have) or `all`. Each source is one
 entry in `internal/services/scrape_jobs/registry.go`: for every media and
 scope it says whether it can, with a reason when it cannot, which options
 it takes, and how it builds its command. `GET /api/scrapes/sources` serves
@@ -107,4 +108,9 @@ default `anime-scraper-anilist-sync`). Running one of those CronJobs as-is
 waits for that source's runs the same way. A request starts all its runs or
 none: busy checks are made once, after planning, right before the Jobs are
 created, and if a create fails the Jobs already created are deleted and the
-answer (`500`, or `409` for a name clash) names the source that failed.
+answer (`500`, or `409` for a name clash) names the source that failed;
+the cluster's error is logged, not returned. An option left out takes its
+default (MyAnimeList's `data` is every part the media has, sent as no
+`--data`); `null` is refused. A missing CronJob is a `400` naming it, and
+the preview shows it on that source's run (`error`) and still plans the
+others.

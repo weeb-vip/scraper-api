@@ -192,9 +192,9 @@ func (s *ScrapeJobService) Trigger(ctx context.Context, req TriggerRequest, trig
 		return nil, err
 	}
 
-	cron, err := s.client.BatchV1().CronJobs(s.namespace).Get(ctx, plan.BaseCronJob, metav1.GetOptions{})
+	cron, err := s.cronJob(ctx, plan.BaseCronJob)
 	if err != nil {
-		return nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
+		return nil, err
 	}
 
 	// Built before the busy check, so a run this CronJob cannot do is refused
@@ -315,54 +315,87 @@ type PlannedRun struct {
 	Note string `json:"note,omitempty"`
 	// Exclusive runs wait for any other MAL scrape.
 	Exclusive bool `json:"exclusive"`
+	// Error says why this run could not be planned (no command then);
+	// the request as a whole would be refused for it.
+	Error string `json:"error,omitempty"`
 }
 
 // Preview plans req exactly as Request would, from the same CronJobs, and
 // returns the runs without creating them.
 func (s *ScrapeJobService) Preview(ctx context.Context, req ScrapeRequest) ([]PlannedRun, error) {
-	plans, jobs, err := s.planJobs(ctx, req, "")
+	plans, jobs, errs, err := s.planJobsEach(ctx, req, "")
 	if err != nil {
 		return nil, err
 	}
 	out := make([]PlannedRun, len(plans))
 	for i, plan := range plans {
-		c := jobs[i].Spec.Template.Spec.Containers[0]
 		out[i] = PlannedRun{
 			Source:    plan.Source,
 			Kind:      string(plan.Kind),
 			Summary:   plan.Summary,
-			Command:   append(append([]string{}, c.Command...), c.Args...),
 			Note:      plan.Note,
 			Exclusive: plan.Scraper,
 		}
+		if errs[i] != nil {
+			// Only a refusal is shown as such; anything else stays in the
+			// logs, as the handler does for a failed request.
+			out[i].Error = "could not plan this run"
+			if errors.Is(errs[i], ErrInvalidTrigger) {
+				out[i].Error = strings.TrimPrefix(errs[i].Error(), ErrInvalidTrigger.Error()+": ")
+			}
+			continue
+		}
+		c := jobs[i].Spec.Template.Spec.Containers[0]
+		out[i].Command = append(append([]string{}, c.Command...), c.Args...)
 	}
 	return out, nil
 }
 
 // planJobs validates req and builds its Jobs, without creating them.
 func (s *ScrapeJobService) planJobs(ctx context.Context, req ScrapeRequest, triggeredBy string) ([]JobPlan, []*batchv1.Job, error) {
-	plans, err := s.catalogue.PlanRequest(req)
+	plans, jobs, errs, err := s.planJobsEach(ctx, req, triggeredBy)
 	if err != nil {
 		return nil, nil, err
 	}
-	crons := map[string]*batchv1.CronJob{}
-	jobs := make([]*batchv1.Job, 0, len(plans))
-	for _, plan := range plans {
-		cron, ok := crons[plan.BaseCronJob]
-		if !ok {
-			cron, err = s.client.BatchV1().CronJobs(s.namespace).Get(ctx, plan.BaseCronJob, metav1.GetOptions{})
-			if err != nil {
-				return nil, nil, fmt.Errorf("reading CronJob %s: %w", plan.BaseCronJob, err)
-			}
-			crons[plan.BaseCronJob] = cron
+	for _, e := range errs {
+		if e != nil {
+			return nil, nil, e
 		}
-		job, err := s.buildJob(cron, plan, triggeredBy, s.jobName(plan.Kind))
-		if err != nil {
-			return nil, nil, err
-		}
-		jobs = append(jobs, job)
 	}
 	return plans, jobs, nil
+}
+
+// planJobsEach is planJobs with each source's Job error kept apart (a
+// missing CronJob, an image that cannot run the sync), so a preview can
+// show the other sources' plans. err is a request the registry refuses.
+func (s *ScrapeJobService) planJobsEach(ctx context.Context, req ScrapeRequest, triggeredBy string) ([]JobPlan, []*batchv1.Job, []error, error) {
+	plans, err := s.catalogue.PlanRequest(req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	jobs := make([]*batchv1.Job, len(plans))
+	errs := make([]error, len(plans))
+	for i, plan := range plans {
+		cron, err := s.cronJob(ctx, plan.BaseCronJob)
+		if err == nil {
+			jobs[i], err = s.buildJob(cron, plan, triggeredBy, s.jobName(plan.Kind))
+		}
+		errs[i] = err
+	}
+	return plans, jobs, errs, nil
+}
+
+// cronJob reads a CronJob a run is built on; a missing one is the
+// request's fault (or the configuration's), not a cluster error.
+func (s *ScrapeJobService) cronJob(ctx context.Context, name string) (*batchv1.CronJob, error) {
+	cron, err := s.client.BatchV1().CronJobs(s.namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, invalid("CronJob %s does not exist in %s", name, s.namespace)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading CronJob %s: %w", name, err)
+	}
+	return cron, nil
 }
 
 func (s *ScrapeJobService) requestID() string {

@@ -416,7 +416,12 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 			status = http.StatusConflict
 		}
 		logger.FromCtx(r.Context()).Error("scrape request failed part way", zap.Error(err))
-		writeJSON(w, status, map[string]any{"error": start.Error(), "source": start.Source, "kept": start.Kept})
+		// The detail (cluster errors, Job names) stays in the log above.
+		msg := fmt.Sprintf("could not start the %s run; started runs were removed", start.Source)
+		if len(start.Kept) > 0 {
+			msg = fmt.Sprintf("could not start the %s run; some started runs could not be removed", start.Source)
+		}
+		writeJSON(w, status, map[string]any{"error": msg, "source": start.Source, "kept": start.Kept})
 	case errors.Is(err, scrape_jobs.ErrInvalidTrigger):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	case errors.Is(err, scrape_jobs.ErrBusy):

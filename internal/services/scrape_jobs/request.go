@@ -91,6 +91,18 @@ type Source struct {
 	title func(media Media, raw string) (id string, url, ok bool)
 	// build makes the Job plan; Summary is filled in by the caller.
 	build func(c Catalogue, r SourceRun) (JobPlan, error)
+	// describe, when set, words the run's titles for its summary in place
+	// of the scope's usual words ("" keeps them).
+	describe func(r SourceRun) string
+	// Alongside is said about this source's run when another source is in
+	// the same request.
+	Alongside []AlongsideNote `json:"alongside,omitempty"`
+}
+
+// AlongsideNote is a note a run carries when Source is picked with it.
+type AlongsideNote struct {
+	Source string `json:"source"`
+	Note   string `json:"note"`
 }
 
 type MediaSupport struct {
@@ -107,6 +119,9 @@ type ScopeSupport struct {
 	Reason string `json:"reason,omitempty"`
 	// Note says what the run does and how long it takes, when supported.
 	Note string `json:"note,omitempty"`
+	// AllNew: for Recently updated, the source can also take every new
+	// title with no window at all (since "all").
+	AllNew bool `json:"allNew,omitempty"`
 }
 
 // OptionType is how an option's value is given.
@@ -115,7 +130,9 @@ type OptionType string
 const (
 	OptionBool OptionType = "bool"
 	OptionInt  OptionType = "int"
-	// OptionChoices is any subset of Choices (none = all).
+	// OptionChoices is a list of Choices values: only those for the
+	// request's media, and every Required one. Absent, it is Default (for
+	// the media); a list of all of them is the same as leaving it out.
 	OptionChoices OptionType = "choices"
 )
 
@@ -166,14 +183,27 @@ type Catalog struct {
 	Scopes  []ScopeDef `json:"scopes"`
 	Seasons []string   `json:"seasons"`
 	// Years is the range a season or year scope takes.
-	Years   YearRange `json:"years"`
-	Sources []Source  `json:"sources"`
+	Years YearRange `json:"years"`
+	// Since is the window Recently updated takes, in days.
+	Since   SinceRange `json:"since"`
+	Sources []Source   `json:"sources"`
+}
+
+type SinceRange struct {
+	MinDays int `json:"minDays"`
+	MaxDays int `json:"maxDays"`
+	// Presets are the windows the form offers first; any whole number of
+	// days in range is taken.
+	Presets []int `json:"presets"`
 }
 
 type YearRange struct {
 	Min int `json:"min"`
 	Max int `json:"max"`
 }
+
+// sinceAll is the updated window meaning every new title.
+const sinceAll = "all"
 
 // Sources returns the request choices and the registry.
 func Sources() Catalog {
@@ -182,6 +212,7 @@ func Sources() Catalog {
 		Scopes:  scopeDefs,
 		Seasons: []string{"WINTER", "SPRING", "SUMMER", "FALL"},
 		Years:   YearRange{Min: minYear, Max: time.Now().UTC().Year() + maxYearsAhead},
+		Since:   SinceRange{MinDays: 1, MaxDays: maxDays, Presets: []int{1, 7, 30, 90}},
 		Sources: registry,
 	}
 }
@@ -233,7 +264,8 @@ type ScopeRequest struct {
 	// Titles are URLs or ids of any selected source; a URL goes to the
 	// source it names, a bare id to the one selected source it fits.
 	Titles []string `json:"titles,omitempty"`
-	// Since is a window back from now: "7d" or "12h".
+	// Since is a window back from now: "7d" or "12h", or "all" (every new
+	// title, no window) for a source whose updated scope has AllNew.
 	Since string `json:"since,omitempty"`
 }
 
@@ -250,7 +282,8 @@ type SourceRun struct {
 	Year   int
 	// IDs are this source's titles, normalised by its title func.
 	IDs []string
-	// Since is the checked window ("7d"); SinceText says it in words.
+	// Since is the checked window ("7d", or "all"); SinceText says it in
+	// words.
 	Since     string
 	SinceText string
 	Options   OptionValues
@@ -303,8 +336,12 @@ func (c Catalogue) PlanRequest(req ScrapeRequest) ([]JobPlan, error) {
 			return nil, invalid("source %s given twice", src.ID)
 		}
 		seen[src.ID] = true
-		if ss := src.scopeSupport(req.Media, req.Scope.Type); !ss.Supported {
+		ss := src.scopeSupport(req.Media, req.Scope.Type)
+		if !ss.Supported {
 			return nil, invalid("%s: %s", src.Label, ss.Reason)
+		}
+		if base.Since == sinceAll && !ss.AllNew {
+			return nil, invalid("%s needs a window of days, not all new", src.Label)
 		}
 		sources = append(sources, src)
 	}
@@ -333,6 +370,11 @@ func (c Catalogue) PlanRequest(req ScrapeRequest) ([]JobPlan, error) {
 		plan.Summary = summarize(src, run)
 		plan.Source = src.ID
 		plan.Note = src.scopeSupport(req.Media, req.Scope.Type).Note
+		for _, a := range src.Alongside {
+			if seen[a.Source] {
+				plan.Note = strings.TrimSpace(plan.Note + " " + a.Note)
+			}
+		}
 		plans = append(plans, plan)
 	}
 	return plans, nil
@@ -354,9 +396,13 @@ func (c Catalogue) checkScope(s ScopeRequest, run *SourceRun) error {
 		}
 		run.Year = s.Year
 	case TitlesUpdated:
+		if strings.EqualFold(strings.TrimSpace(s.Since), sinceAll) {
+			run.Since, run.SinceText = sinceAll, "all new"
+			return nil
+		}
 		window, text, err := syncWindow(s.Since)
 		if err != nil {
-			return invalid("since must be a window like 7d or 12h, at most %dd", maxDays)
+			return invalid("since must be a window like 7d or 12h, at most %dd, or all", maxDays)
 		}
 		run.Since, run.SinceText = window, text
 	}
@@ -444,7 +490,9 @@ func checkOptions(src Source, media Media, scope TitleScope, given map[string]js
 			if opt.appliesTo(media, scope) {
 				switch d := opt.Default.(type) {
 				case []string:
-					out[opt.ID] = append([]string{}, d...)
+					// Only the choices this media has.
+					allowed := opt.choicesFor(media)
+					out[opt.ID] = slices.DeleteFunc(append([]string{}, d...), func(v string) bool { return !slices.Contains(allowed, v) })
 				default:
 					out[opt.ID] = d
 				}
@@ -474,6 +522,10 @@ func checkOptions(src Source, media Media, scope TitleScope, given map[string]js
 }
 
 func parseOption(opt Option, media Media, raw json.RawMessage) (any, error) {
+	if t := bytes.TrimSpace(raw); len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		// Leave an option out for its default; null is a mistake.
+		return nil, fmt.Errorf("must not be null")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	switch opt.Type {
 	case OptionBool:
@@ -541,11 +593,20 @@ func summarize(src Source, r SourceRun) string {
 		}
 		parts = append(parts, fmt.Sprintf("%d %s", len(r.IDs), noun))
 	case TitlesUpdated:
-		parts = append(parts, "Updated in "+r.SinceText)
+		if r.SinceText == "all new" {
+			parts = append(parts, "All new")
+		} else {
+			parts = append(parts, "Updated in "+r.SinceText)
+		}
 	case TitlesCatalog:
 		parts = append(parts, "Titles we have")
 	case TitlesAll:
 		parts = append(parts, "Everything")
+	}
+	if src.describe != nil {
+		if d := src.describe(r); d != "" {
+			parts[1] = d
+		}
 	}
 	parts = append(parts, src.Label)
 	line := strings.Join(parts, " · ")

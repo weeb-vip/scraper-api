@@ -193,14 +193,20 @@ func TestRequestPartialStartNamesTheSource(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	assert.Equal(t, "AniList", body.Source)
-	assert.Contains(t, body.Error, "could not start the AniList run of request req-1")
-	assert.Contains(t, body.Error, "were removed, so nothing is running")
+	assert.Equal(t, "could not start the AniList run; started runs were removed", body.Error)
+	assert.NotContains(t, rec.Body.String(), "unexpected EOF", "cluster detail stays in the log")
 
 	clash := &scrape_jobs.StartError{Request: "req-1", Source: "MangaDex",
 		Err: apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, "scrape-mangadex-1")}
 	rec = do(t, Router(&stubService{triggerErr: clash}, nil), "POST", "/requests", `{}`)
 	assert.Equal(t, http.StatusConflict, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"source":"MangaDex"`)
+	assert.NotContains(t, rec.Body.String(), "scrape-mangadex-1")
+
+	kept := &scrape_jobs.StartError{Request: "req-1", Source: "AniList", Kept: []string{"scrape-mal-1"}, Err: io.ErrUnexpectedEOF}
+	rec = do(t, Router(&stubService{triggerErr: kept}, nil), "POST", "/requests", `{}`)
+	assert.Contains(t, rec.Body.String(), "some started runs could not be removed")
+	assert.Contains(t, rec.Body.String(), `"kept":["scrape-mal-1"]`)
 }
 
 func TestRequestErrors(t *testing.T) {

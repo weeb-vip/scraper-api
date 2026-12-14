@@ -160,28 +160,28 @@ func TestRequestCommands(t *testing.T) {
 		summary string
 	}{
 		{source: "mal", media: MediaAnime, scope: TitlesSeason,
-			args:    []string{"seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1", "--data", "main,characters"},
-			summary: "Anime · Winter 2027 · MyAnimeList (main, characters)"},
+			args:    []string{"seasonal", "--season", "WINTER_2027", "--headless", "--limit", "1"},
+			summary: "Anime · Winter 2027 · MyAnimeList"},
 		{source: "mal", media: MediaAnime, scope: TitlesYear, options: opts("data", []string{"main"}, "concurrency", 3),
 			args:    []string{"year", "2026", "--headless", "--limit", "3", "--data", "main"},
 			summary: "Anime · 2026 · MyAnimeList (main; 3 at once)"},
-		{source: "mal", media: MediaAnime, scope: TitlesUpdated,
+		{source: "mal", media: MediaAnime, scope: TitlesUpdated, options: opts("data", []string{"main", "characters"}),
 			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--new", "--days", "7", "--data", "main,characters"},
-			summary: "Anime · Updated in the last 7 days · MyAnimeList (main, characters)"},
+			summary: "Anime · Added in the last 7 days · MyAnimeList (main, characters)"},
 		{source: "mal", media: MediaAnime, scope: TitlesIDs,
-			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main,characters", "https://myanimelist.net/anime/5114"},
-			summary: "Anime · 1 title · MyAnimeList (main, characters)"},
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "https://myanimelist.net/anime/5114"},
+			summary: "Anime · 1 title · MyAnimeList"},
 		{source: "mal", media: MediaAnime, scope: TitlesCatalog, options: opts("data", []string{"main", "characters", "episodes"}),
-			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main,characters,episodes"},
+			args:    []string{"scrape", "--site", "myanimelist", "--headless", "--limit", "1"},
 			summary: "Anime · Titles we have · MyAnimeList"},
 		{source: "mal", media: MediaAnime, scope: TitlesAll,
 			steps: [][]string{
 				{"collect", "--site", "myanimelist", "--headless", "--limit", "1"},
-				{"scrape", "--site", "myanimelist", "--headless", "--limit", "1", "--data", "main,characters"},
+				{"scrape", "--site", "myanimelist", "--headless", "--limit", "1"},
 			},
-			summary: "Anime · Everything · MyAnimeList (main, characters)"},
+			summary: "Anime · Everything · MyAnimeList"},
 		{source: "mal", media: MediaManga, scope: TitlesIDs,
-			args:    []string{"scrape", "manga", "--headless", "--limit", "1", "--data", "main,characters", "https://myanimelist.net/manga/5114"},
+			args:    []string{"scrape", "manga", "--headless", "--limit", "1", "https://myanimelist.net/manga/5114"},
 			summary: "Manga · 1 title · MyAnimeList"},
 		{source: "mal", media: MediaManga, scope: TitlesCatalog, options: opts("data", []string{"main"}),
 			args:    []string{"scrape", "manga", "--headless", "--limit", "1", "--data", "main"},
@@ -189,7 +189,7 @@ func TestRequestCommands(t *testing.T) {
 		{source: "mal", media: MediaManga, scope: TitlesAll,
 			steps: [][]string{
 				{"collect", "manga", "--headless", "--limit", "1"},
-				{"scrape", "manga", "--headless", "--limit", "1", "--data", "main,characters"},
+				{"scrape", "manga", "--headless", "--limit", "1"},
 			},
 			summary: "Manga · Everything · MyAnimeList"},
 
@@ -284,7 +284,7 @@ func TestRequestManySourcesOnePlanEach(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Len(t, plans, 3)
-	assert.Equal(t, []string{"scrape", "manga", "--headless", "--limit", "1", "--data", "main,characters",
+	assert.Equal(t, []string{"scrape", "manga", "--headless", "--limit", "1",
 		"https://myanimelist.net/manga/2", "https://myanimelist.net/manga/13"}, plans[0].Args)
 	assert.Equal(t, []string{"sync", "anilist", "--kind", "manga", "--ids", "30002", "--dry-run"}, plans[1].Args)
 	assert.Equal(t, []string{"sync", "mangadex", "--ids", "a1c7c817-4e59-43b7-9365-09675a149a6f"}, plans[2].Args, "the same manga twice is one id")
@@ -352,6 +352,9 @@ func TestRequestRejectsBadOptions(t *testing.T) {
 		{"unknown data part", "mal", opts("data", []string{"pictures"}), "must be any of main, characters, episodes"},
 		{"data without main", "mal", opts("data", []string{"characters"}), "Data to fetch: must include main page"},
 		{"empty data", "mal", opts("data", []string{}), "must include main page"},
+		{"null list", "mal", opts("data", nil), "Data to fetch: must not be null"},
+		{"null int", "anilist", opts("limit", nil), "must not be null"},
+		{"null bool", "anilist", opts("dryRun", nil), "must not be null"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -376,6 +379,59 @@ func TestMALUpdatedRoundsHoursUpToDays(t *testing.T) {
 	assert.Contains(t, strings.Join(plans[0].Args, " "), "--new --days 2")
 }
 
+func TestMALUpdatedWindows(t *testing.T) {
+	tests := []struct {
+		since, args, summary string
+	}{
+		{"1d", "--new --days 1", "Anime · Added in the last day · MyAnimeList"},
+		{"90d", "--new --days 90", "Anime · Added in the last 90 days · MyAnimeList"},
+		{"365d", "--new --days 365", "Anime · Added in the last 365 days · MyAnimeList"},
+		{"all", "--new", "Anime · All new links · MyAnimeList"},
+		{"ALL", "--new", "Anime · All new links · MyAnimeList"},
+	}
+	for _, tt := range tests {
+		plans, err := testCatalogue().PlanRequest(ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: tt.since},
+			Sources: []SourceSelection{{ID: "mal"}}})
+		require.NoError(t, err, tt.since)
+		assert.True(t, strings.HasSuffix(strings.Join(plans[0].Args, " "), tt.args), "%s: %v", tt.since, plans[0].Args)
+		assert.Equal(t, tt.summary, plans[0].Summary)
+	}
+
+	_, err := testCatalogue().PlanRequest(ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: "all"},
+		Sources: []SourceSelection{{ID: "mal"}, {ID: "anilist"}}})
+	require.ErrorIs(t, err, ErrInvalidTrigger)
+	assert.Contains(t, err.Error(), "AniList needs a window of days, not all new")
+	_, err = testCatalogue().PlanRequest(ScrapeRequest{Media: MediaAnime, Scope: ScopeRequest{Type: TitlesUpdated, Since: "366d"},
+		Sources: []SourceSelection{{ID: "mal"}}})
+	require.ErrorIs(t, err, ErrInvalidTrigger)
+}
+
+func TestMALDataDefaultsToAllForTheMedia(t *testing.T) {
+	for _, media := range []Media{MediaAnime, MediaManga} {
+		plans, err := testCatalogue().PlanRequest(ScrapeRequest{Media: media, Scope: ScopeRequest{Type: TitlesCatalog},
+			Sources: []SourceSelection{{ID: "mal"}}})
+		require.NoError(t, err)
+		assert.NotContains(t, plans[0].Args, "--data", "%s: the full set is the scraper's default", media)
+		assert.NotContains(t, plans[0].Summary, "(")
+	}
+	plans, err := testCatalogue().PlanRequest(ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mal", Options: opts("data", []string{"characters", "main"})}}})
+	require.NoError(t, err)
+	assert.NotContains(t, plans[0].Args, "--data", "all of manga's, in any order")
+}
+
+func TestMangaUpdatesNotesMangaDexAlongside(t *testing.T) {
+	plans, err := testCatalogue().PlanRequest(ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mangaupdates"}, {ID: "mangadex"}}})
+	require.NoError(t, err)
+	assert.Contains(t, plans[0].Note, "Runs alongside MangaDex: ties MangaDex makes in this run are refreshed next time.")
+	assert.NotContains(t, plans[1].Note, "alongside")
+	plans, err = testCatalogue().PlanRequest(ScrapeRequest{Media: MediaManga, Scope: ScopeRequest{Type: TitlesCatalog},
+		Sources: []SourceSelection{{ID: "mangaupdates"}}})
+	require.NoError(t, err)
+	assert.NotContains(t, plans[0].Note, "alongside")
+}
+
 func TestSourcesCatalog(t *testing.T) {
 	cat := Sources()
 	assert.Equal(t, minYear, cat.Years.Min)
@@ -390,6 +446,9 @@ func TestSourcesCatalog(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, string(b), `"title"`, "funcs are not served")
 	assert.True(t, slices.ContainsFunc(cat.Sources, func(s Source) bool { return s.ID == "mal" && s.Exclusive }))
+	assert.Equal(t, SinceRange{MinDays: 1, MaxDays: 365, Presets: []int{1, 7, 30, 90}}, cat.Since)
+	assert.True(t, malSource.scopeSupport(MediaAnime, TitlesUpdated).AllNew)
+	assert.False(t, aniListSource.scopeSupport(MediaAnime, TitlesUpdated).AllNew)
 }
 
 func TestOptionErrorsAreDeterministic(t *testing.T) {
