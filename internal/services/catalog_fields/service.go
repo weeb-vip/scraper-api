@@ -422,17 +422,17 @@ func (s *CatalogFieldsService) TitleFields(ctx context.Context, kind, id string)
 	}
 	cands := picked.vals
 	stale := map[string]bool{}
-	// live: MAL always (as in the merger), and every source with a
-	// readable record.
+	// live, as in the merger: MAL always, and every source with a stored
+	// record, readable or not (the row's value from it keeps standing).
 	live := map[string]bool{rowSource: true}
 	now := s.now()
 	for src, at := range picked.fetched {
-		live[src] = true
 		if now.Sub(at) > StaleAfter {
 			stale[src] = true
 		}
 	}
 	for i, r := range records {
+		live[r.Source] = true
 		sv := SourceView{Source: r.Source, Label: sourceLabel(k, r.Source), SourceID: r.SourceID, FetchedAt: r.FetchedAt,
 			Stale: now.Sub(r.FetchedAt) > StaleAfter, Unreadable: picked.unreadable[i]}
 		if r.URL != nil {

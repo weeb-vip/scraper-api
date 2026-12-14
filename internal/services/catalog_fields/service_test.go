@@ -464,9 +464,9 @@ func TestFirstReadableRecordPerSource(t *testing.T) {
 	assert.Len(t, f.used, 1)
 }
 
-// Only a readable record makes its source live: the row's value stops
-// standing for a source whose only record cannot be read.
-func TestUnreadableRecordIsNotLive(t *testing.T) {
+// As in the merger, a source with any stored record is live, even one that
+// cannot be read: the row's value from it keeps standing.
+func TestUnreadableRecordIsStillLive(t *testing.T) {
 	s, f := newService(t)
 	f.prov[animeID] = append(f.prov[animeID], repo.Provenance{Field: "title_en", Source: "anilist", UpdatedAt: now})
 	f.records[animeID] = []repo.SourceRecord{
@@ -478,5 +478,5 @@ func TestUnreadableRecordIsNotLive(t *testing.T) {
 	require.NoError(t, err)
 	en := field(t, v, "title_en")
 	assert.Equal(t, "anilist", en.Source)
-	assert.Equal(t, "kitsu", en.NextPick, "AniList's row value no longer stands")
+	assert.Equal(t, "anilist", en.NextPick, "AniList's row value still stands")
 }
