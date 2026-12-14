@@ -107,6 +107,20 @@ The GraphQL schema includes `@Authenticated` directives on protected endpoints. 
 
 `graph/taxonomy.graphqls` is the admin's tag review (taxonomyTags, unmappedTags, mapSourceTag, ...), layered repository (`internal/db/repositories/taxonomy`, raw SQL) → service (`internal/services/taxonomy`, validation) → resolver (`internal/resolvers/taxonomy.go`). The tables (tag, tag_alias, unmapped_tag, media_tag, media_source_tag) and the `retag_source_key` / `retag_all` functions belong to anime-scraper-go and live in the same anime database this service connects to. Every alias write upserts tag_alias (created_by = x-user-id), deletes the unmapped_tag row and calls `retag_source_key` in one transaction. The repository's integration tests run when `TAXONOMY_TEST_DSN` points at a scratch Postgres; they create stub retag functions from `testdata/schema.sql`.
 
+## Catalog merge controls (`/api/scrapes/catalog`)
+
+`http/handlers/catalog` + `internal/services/catalog_fields` +
+`internal/db/repositories/catalog_fields`: the admin panel's field priority
+page and per-title "Fields & sources". Mounted under `/api/scrapes/` because
+that is the only prefix the admin panel's oauth2-proxy forwards here (same
+auth as the scrape routes; the forwarded email is recorded as
+`field_precedence.updated_by` / `field_provenance.locked_by`). The tables
+(`field_precedence`, `field_provenance`, `source_record`, `external_id`) are
+anime-scraper-go's; `catalog_fields/fields.go` and `values.go` mirror its
+`internal/catalog` field list, columns, sources, `StaleAfter` and
+`RecordValues`: change them together. Writes follow the merger's rules: an
+admin-set column is locked in the same transaction.
+
 ## Database Schema
 
 Key entities:

@@ -8,13 +8,16 @@ import (
 	"github.com/rs/cors"
 	"github.com/weeb-vip/scraper-api/config"
 	"github.com/weeb-vip/scraper-api/http/handlers"
+	"github.com/weeb-vip/scraper-api/http/handlers/catalog"
 	"github.com/weeb-vip/scraper-api/http/handlers/scrapes"
 	"github.com/weeb-vip/scraper-api/http/middleware"
 	"github.com/weeb-vip/scraper-api/internal/db"
+	catalog_fields_repo "github.com/weeb-vip/scraper-api/internal/db/repositories/catalog_fields"
 	scrape_progress_repo "github.com/weeb-vip/scraper-api/internal/db/repositories/scrape_progress"
 	"github.com/weeb-vip/scraper-api/internal/eventbus"
 	"github.com/weeb-vip/scraper-api/internal/kube"
 	"github.com/weeb-vip/scraper-api/internal/logger"
+	"github.com/weeb-vip/scraper-api/internal/services/catalog_fields"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_jobs"
 	"github.com/weeb-vip/scraper-api/internal/services/scrape_progress"
 	"github.com/weeb-vip/scraper-api/metrics"
@@ -41,6 +44,9 @@ func SetupServer(cfg config.Config) *chi.Mux {
 	router.Handle("/metrics", metrics.NewPrometheusInstance().Handler())
 
 	if cfg.ScrapeConfig.Enabled {
+		// Before /api/scrapes: the admin panel's proxy forwards only that
+		// prefix here, and the more specific mount wins.
+		mountCatalog(router, cfg)
 		mountScrapes(router, cfg)
 	}
 
@@ -69,6 +75,14 @@ func mountScrapes(router *chi.Mux, conf config.Config) {
 		progress = startScrapeProgress(context.Background(), conf)
 	}
 	router.Mount("/api/scrapes", scrapes.Router(svc, progress))
+}
+
+// mountCatalog adds the catalog merge controls (field precedence, per-title
+// provenance and locks) over the anime database.
+func mountCatalog(router *chi.Mux, conf config.Config) {
+	database := db.NewDatabase(conf.DBConfig)
+	fields := catalog_fields.NewCatalogFieldsService(catalog_fields_repo.NewCatalogFieldsRepository(database))
+	router.Mount("/api/scrapes/catalog", catalog.Router(fields))
 }
 
 // startScrapeProgress folds the scraper's item events into Postgres in the
