@@ -11,19 +11,23 @@ type ScrapeRun struct {
 	TriggeredBy string
 	CronJob     string
 	Scheduled   bool
-	Command     string
-	Pod         string
-	Workers     int
-	CreatedAt   time.Time
-	StartedAt   *time.Time
-	LastEventAt *time.Time
-	EndedAt     *time.Time
-	LastSeq     int64
-	Deduped     int
-	Status      string
-	Reason      string
-	FinishedAt  *time.Time
-	UpdatedAt   time.Time
+	// ReportsProgress: the run's scraper was set up to send progress events.
+	// nil is unknown (a run recorded before this was), read as reporting;
+	// saving nil keeps what is stored.
+	ReportsProgress *bool
+	Command         string
+	Pod             string
+	Workers         int
+	CreatedAt       time.Time
+	StartedAt       *time.Time
+	LastEventAt     *time.Time
+	EndedAt         *time.Time
+	LastSeq         int64
+	Deduped         int
+	Status          string
+	Reason          string
+	FinishedAt      *time.Time
+	UpdatedAt       time.Time
 }
 
 func (ScrapeRun) TableName() string { return "scrape_run" }

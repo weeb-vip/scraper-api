@@ -211,6 +211,9 @@ type Catalogue struct {
 	RunnableCronJobs []string
 	// ScraperCronJobs are the CronJobs that crawl MAL, for the one-at-a-time rule.
 	ScraperCronJobs []string
+	// ProgressConfigMaps are the ConfigMaps known to carry NATSURL, for a
+	// run's reportsProgress (this service cannot read them).
+	ProgressConfigMaps []string
 	// Now is injectable for tests.
 	Now func() time.Time
 }
